@@ -10,7 +10,7 @@ use agent_client_protocol::{
         schema::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
-            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, EnvVariable, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
             PermissionOptionKind, PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOptions, SessionModeState, SessionNotification,
@@ -971,6 +971,9 @@ pub struct LaunchOptions {
     pub codebase_indexer: bool,
     pub disabled_skills: Vec<PathBuf>,
     pub measurement_read_only: bool,
+    pub mcp_proxy: bool,
+    pub disabled_mcp_servers: Vec<String>,
+    pub disable_spill_firewall: bool,
 }
 
 /// Open a connection: returns the command and event ends, and the future that
@@ -1222,24 +1225,25 @@ fn project_priming_text(
         .then(|| crate::companion::session_priming_for_companions(extra))
         .flatten();
 
-    let append_companions = |base: Option<String>, companions: Option<&str>| -> Option<String> {
-        match (base, companions) {
-            (Some(mut text), Some(extra_text)) => {
-                text.push_str("\n\n");
-                text.push_str(extra_text);
-                Some(text)
-            }
-            (Some(text), None) => Some(text),
-            (None, Some(extra_text)) => Some(extra_text.to_string()),
-            (None, None) => None,
-        }
+    let join_blocks = |parts: Vec<Option<String>>| -> Option<String> {
+        let non_empty: Vec<String> = parts
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        (!non_empty.is_empty()).then(|| non_empty.join("\n\n"))
     };
-
     if let Some(index_text) = codebase_index {
-        return (append_companions(Some(index_text), companion_priming.as_deref()), None);
+        return (
+            join_blocks(vec![Some(index_text), companion_priming]),
+            None,
+        );
     }
     if let Some(pack_text) = context_pack {
-        return (None, append_companions(Some(pack_text), companion_priming.as_deref()));
+        return (
+            None,
+            join_blocks(vec![Some(pack_text), companion_priming]),
+        );
     }
     (None, companion_priming)
 }
@@ -1376,6 +1380,64 @@ fn ensure_dir_in_path(path: Option<String>, dir: &Path) -> String {
     }
 }
 
+fn build_mcp_servers(
+    tool: Option<Vec<String>>,
+    revisit_mcp: Option<(PathBuf, Vec<String>)>,
+    options: &LaunchOptions,
+) -> Vec<McpServer> {
+    let is_disabled = |name: &str| options.disabled_mcp_servers.iter().any(|s| s == name);
+    let current_exe = std::env::current_exe().ok();
+
+    let mut servers: Vec<McpServer> = Vec::new();
+    if !is_disabled("chat")
+        && let (Some(args), Some(exe)) = (tool, current_exe.as_ref())
+    {
+        servers.push(McpServer::Stdio(
+            McpServerStdio::new("chat", exe.clone()).args(args),
+        ));
+    }
+
+    let mut external_configs = Vec::new();
+    if !is_disabled(crate::revisit::SERVER_NAME)
+        && let Some((python, revisit_args)) = revisit_mcp
+    {
+        external_configs.push(crate::mcp_proxy::ServerConfig {
+            name: crate::revisit::SERVER_NAME.to_string(),
+            command: python.to_string_lossy().into_owned(),
+            args: revisit_args,
+            env: HashMap::new(),
+        });
+    }
+
+    if !external_configs.is_empty() {
+        if options.mcp_proxy
+            && let Some(exe) = current_exe
+            && let Ok(serialized) = serde_json::to_string(&external_configs)
+        {
+            let mut env = vec![EnvVariable::new(
+                crate::mcp_proxy::CONFIG_ENV,
+                serialized,
+            )];
+            if options.disable_spill_firewall {
+                env.push(EnvVariable::new("CHAT_SPILL_FIREWALL", "0"));
+            }
+            servers.push(McpServer::Stdio(
+                McpServerStdio::new("mcp-proxy", exe)
+                    .args(vec![crate::mcp_proxy::FLAG.to_string()])
+                    .env(env),
+            ));
+        } else {
+            for cfg in external_configs {
+                servers.push(McpServer::Stdio(
+                    McpServerStdio::new(cfg.name, cfg.command).args(cfg.args),
+                ));
+            }
+        }
+    }
+
+    servers
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     spec: AgentSpec,
@@ -1415,7 +1477,11 @@ async fn run(
     }
     // Attach the local Revisit UI MCP server on non-Antigravity adapters
     // (Antigravity loads its own native revisit-ui MCP config and rule).
-    let revisit_mcp = (options.revisit_ui && !spec.uses_antigravity_adapter())
+    let revisit_disabled = options
+        .disabled_mcp_servers
+        .iter()
+        .any(|s| s == crate::revisit::SERVER_NAME);
+    let revisit_mcp = (options.revisit_ui && !spec.uses_antigravity_adapter() && !revisit_disabled)
         .then(|| crate::revisit::detect(path.as_deref(), options.revisit_ui_script.as_deref()).mcp_launch())
         .flatten();
     let (codebase_index_text, context_pack_text) = project_priming_text(&cwd, &extra, &options, previous.is_none());
@@ -1444,16 +1510,7 @@ async fn run(
         }
     }
     // This app, started again as an MCP server, offers the agent its tools.
-    let mut servers: Vec<McpServer> = tool
-        .zip(std::env::current_exe().ok())
-        .map(|(args, exe)| McpServer::Stdio(McpServerStdio::new("chat", exe).args(args)))
-        .into_iter()
-        .collect();
-    if let Some((python, revisit_args)) = revisit_mcp.clone() {
-        servers.push(McpServer::Stdio(
-            McpServerStdio::new(crate::revisit::SERVER_NAME, python).args(revisit_args),
-        ));
-    }
+    let servers = build_mcp_servers(tool, revisit_mcp.clone(), &options);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let ztk_fallback = needs_ztk_fallback_guidance(&spec, ztk_bin.is_some(), home.as_deref());
     let meta = session_meta_with_guidance(
@@ -3309,5 +3366,73 @@ mod tests {
         assert!(wrapped.starts_with("[PLAN MODE — READ-ONLY]"));
         assert!(wrapped.contains("Do NOT edit, write, create, delete, or move files"));
         assert!(wrapped.ends_with("\n\ninspect Cargo.toml"));
+    }
+
+    #[test]
+    fn build_mcp_servers_routes_external_through_proxy_and_respects_disabled() {
+        let revisit = Some((PathBuf::from("python3"), vec!["server.py".into()]));
+
+        // Disabled revisit server is omitted even with mcp_proxy enabled.
+        let disabled_opts = LaunchOptions {
+            mcp_proxy: true,
+            disabled_mcp_servers: vec![crate::revisit::SERVER_NAME.to_string()],
+            ..Default::default()
+        };
+        let servers = build_mcp_servers(None, revisit.clone(), &disabled_opts);
+        assert!(servers.is_empty());
+
+        // Enabled mcp_proxy routes revisit through current_exe with --mcp-proxy flag.
+        let proxy_opts = LaunchOptions {
+            mcp_proxy: true,
+            ..Default::default()
+        };
+        let servers = build_mcp_servers(None, revisit.clone(), &proxy_opts);
+        assert_eq!(servers.len(), 1);
+        match &servers[0] {
+            McpServer::Stdio(stdio) => {
+                assert_eq!(stdio.name, "mcp-proxy");
+                assert_eq!(stdio.args, vec![crate::mcp_proxy::FLAG.to_string()]);
+                assert_eq!(stdio.env.len(), 1);
+                assert_eq!(stdio.env[0].name, crate::mcp_proxy::CONFIG_ENV);
+                assert!(stdio.env[0].value.contains(crate::revisit::SERVER_NAME));
+            }
+            other => panic!("expected Stdio mcp-proxy, got {other:?}"),
+        }
+
+        // Without mcp_proxy, revisit is attached directly.
+        let direct_opts = LaunchOptions::default();
+        let servers = build_mcp_servers(None, revisit, &direct_opts);
+        assert_eq!(servers.len(), 1);
+        match &servers[0] {
+            McpServer::Stdio(stdio) => {
+                assert_eq!(stdio.name, crate::revisit::SERVER_NAME);
+            }
+            other => panic!("expected direct Stdio server, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_mcp_servers_sets_spill_firewall_env_when_disabled() {
+        let revisit = Some((
+            PathBuf::from("/usr/bin/python3"),
+            vec!["revisit.py".to_string()],
+        ));
+        let opts = LaunchOptions {
+            mcp_proxy: true,
+            disable_spill_firewall: true,
+            ..Default::default()
+        };
+        let servers = build_mcp_servers(None, revisit, &opts);
+        assert_eq!(servers.len(), 1);
+        match &servers[0] {
+            McpServer::Stdio(stdio) => {
+                assert_eq!(stdio.name, "mcp-proxy");
+                assert!(stdio
+                    .env
+                    .iter()
+                    .any(|e| e.name == "CHAT_SPILL_FIREWALL" && e.value == "0"));
+            }
+            other => panic!("expected Stdio mcp-proxy, got {other:?}"),
+        }
     }
 }

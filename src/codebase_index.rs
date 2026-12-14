@@ -916,42 +916,259 @@ pub fn extract_l0(rel_path: &str, code: &str) -> String {
 
 /// Extract L1 compressed behavior (L0 + deduplicated control-flow signals) for a source file.
 pub fn extract_l1(rel_path: &str, code: &str) -> String {
+    extract_l1_impl(rel_path, code, false)
+}
+
+/// Extract L1 compressed behavior with 1-based line numbers (`L<line>: ...`) so agents
+/// and surgical preflight can jump straight to exact line ranges.
+pub fn extract_numbered_outline(rel_path: &str, code: &str) -> String {
+    extract_l1_impl(rel_path, code, true)
+}
+
+fn extract_l1_impl(rel_path: &str, code: &str, include_line_numbers: bool) -> String {
     let mut lines = Vec::new();
     let mut seen = HashSet::new();
 
-    let push_unique = |lines: &mut Vec<String>, seen: &mut HashSet<String>, item: String| {
+    lines.push(rel_path.to_string());
+
+    let push_unique = |lines: &mut Vec<String>,
+                       seen: &mut HashSet<String>,
+                       line_no: usize,
+                       item: String| {
         if lines.len() < 140 && seen.insert(item.clone()) {
-            lines.push(item);
+            if include_line_numbers {
+                lines.push(format!("L{line_no}: {item}"));
+            } else {
+                lines.push(item);
+            }
         }
     };
 
-    push_unique(&mut lines, &mut seen, rel_path.to_string());
-
-    for raw_line in code.lines() {
+    for (idx, raw_line) in code.lines().enumerate() {
         if lines.len() >= 140 {
             break;
         }
+        let line_no = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() || is_comment_line(line) {
             continue;
         }
         if is_import_line(line) {
             let clipped = truncate_utf8(&collapse_whitespace(line), 120).to_string();
-            push_unique(&mut lines, &mut seen, format!("USE:{clipped}"));
+            push_unique(&mut lines, &mut seen, line_no, format!("USE:{clipped}"));
             continue;
         }
         if let Some(decl) = parse_decl(line) {
-            push_unique(&mut lines, &mut seen, format!("OUT {decl}"));
+            push_unique(&mut lines, &mut seen, line_no, format!("OUT {decl}"));
             continue;
         }
         if let Some(tag) = first_control_tag(line) {
             let compact = collapse_whitespace(line);
             let clipped = truncate_utf8(&compact, 100);
-            push_unique(&mut lines, &mut seen, format!("{tag}:{clipped}"));
+            push_unique(&mut lines, &mut seen, line_no, format!("{tag}:{clipped}"));
         }
     }
 
     lines.join("\n")
+}
+
+/// Find `symbol` (fn/struct/enum/impl/class/interface/const/def/function/export) in `code`
+/// using brace-or-indent scope tracking and return `(start_line_1based, end_line_1based, numbered_slice)`.
+pub fn extract_symbol_slice(
+    rel_path: &str,
+    code: &str,
+    symbol: &str,
+    max_lines: usize,
+) -> Option<(usize, usize, String)> {
+    let target = symbol.trim();
+    if target.is_empty() || max_lines == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = code.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let start_idx = lines.iter().position(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && !is_comment_line(trimmed) && decl_matches_symbol(trimmed, target)
+    })?;
+
+    let use_indent_scope = is_python_path(rel_path) && !lines[start_idx].contains('{');
+    let end_idx = if use_indent_scope {
+        scan_indent_scope(&lines, start_idx, max_lines)
+    } else {
+        scan_brace_scope(&lines, start_idx, max_lines)
+    };
+
+    let numbered = (start_idx..=end_idx)
+        .map(|i| format!("{}: {}", i + 1, lines[i]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((start_idx + 1, end_idx + 1, numbered))
+}
+
+fn is_python_path(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi"))
+}
+
+fn decl_matches_symbol(trimmed: &str, symbol: &str) -> bool {
+    if let Some(decl) = parse_decl(trimmed)
+        && let Some((kind, name)) = decl.split_once(':')
+    {
+        if name == symbol {
+            return true;
+        }
+        if kind == "IMPL"
+            && let Some((trait_part, type_part)) = name.split_once(" for ")
+            && (type_part.trim() == symbol || trait_part.trim() == symbol)
+        {
+            return true;
+        }
+    }
+
+    // Also match Rust `const`/`static` and non-exported JS/TS `const`/`let`/`var`.
+    let mut rest = trimmed;
+    loop {
+        let before = rest;
+        if let Some(after) = strip_pub_prefix(rest) {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = strip_word(rest, "export") {
+            rest = strip_word(after, "default").unwrap_or(after);
+            continue;
+        }
+        if let Some(after) = strip_word(rest, "declare") {
+            rest = after;
+            continue;
+        }
+        if rest == before {
+            break;
+        }
+    }
+    for kw in ["const", "static", "let", "var"] {
+        if let Some(after) = strip_word(rest, kw)
+            && extract_ident(after) == Some(symbol)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_brace_scope(lines: &[&str], start_idx: usize, max_lines: usize) -> usize {
+    let limit_idx = (start_idx + max_lines - 1).min(lines.len() - 1);
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    let mut paren_bracket_depth = 0i32;
+
+    for (idx, line) in lines.iter().enumerate().take(limit_idx + 1).skip(start_idx) {
+        let (delta, opened, closed_stmt, next_pb_depth) =
+            scan_line_braces(line, depth, saw_open, paren_bracket_depth);
+        depth += delta;
+        paren_bracket_depth = next_pb_depth;
+        if opened {
+            saw_open = true;
+        }
+        if (saw_open && depth <= 0) || (!saw_open && closed_stmt && depth == 0) {
+            return idx;
+        }
+    }
+    limit_idx
+}
+
+fn scan_line_braces(
+    line: &str,
+    initial_depth: i32,
+    initial_saw_open: bool,
+    initial_paren_bracket_depth: i32,
+) -> (i32, bool, bool, i32) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut delta = 0i32;
+    let mut saw_open = initial_saw_open;
+    let mut closed_stmt = false;
+    let mut paren_bracket_depth = initial_paren_bracket_depth;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        match b {
+            b'"' | b'`' => quote = Some(b),
+            b'\'' => {
+                // Only treat `'` as a char literal when a matching closing `'` appears within 2–4 bytes
+                // (e.g. `'x'`, `'α'`, `'\n'`), so Rust lifetimes like `'a` are not treated as quotes.
+                if let Some(ch) = line[i + 1..].chars().next() {
+                    if ch == '\\' {
+                        if bytes.get(i + 3) == Some(&b'\'') {
+                            i += 4;
+                            continue;
+                        }
+                        if bytes.get(i + 5) == Some(&b'\'') {
+                            i += 6;
+                            continue;
+                        }
+                    } else if ch != '\'' {
+                        let close_idx = i + 1 + ch.len_utf8();
+                        if bytes.get(close_idx) == Some(&b'\'') {
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            b'(' | b'[' => paren_bracket_depth += 1,
+            b')' | b']' => paren_bracket_depth = (paren_bracket_depth - 1).max(0),
+            b'{' => {
+                delta += 1;
+                saw_open = true;
+            }
+            b'}' => delta -= 1,
+            b';' if !saw_open && initial_depth + delta == 0 && paren_bracket_depth == 0 => {
+                closed_stmt = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (delta, saw_open, closed_stmt, paren_bracket_depth)
+}
+
+fn scan_indent_scope(lines: &[&str], start_idx: usize, max_lines: usize) -> usize {
+    let limit_idx = (start_idx + max_lines - 1).min(lines.len() - 1);
+    let base_indent = lines[start_idx].chars().take_while(|c| c.is_whitespace()).count();
+    let mut last_content = start_idx;
+
+    for (idx, line) in lines.iter().enumerate().take(limit_idx + 1).skip(start_idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+        if indent <= base_indent {
+            return last_content;
+        }
+        last_content = idx;
+    }
+    last_content
 }
 
 fn load_or_cache_source(wf: &WalkedFile, require_valid_utf8: bool) -> Option<(Arc<str>, Arc<str>, usize)> {
@@ -3193,5 +3410,138 @@ pub fn process(items: &[i32]) -> i32 {
             10,
         );
         assert!(score.is_some());
+    }
+
+    #[test]
+    fn extract_symbol_slice_finds_rust_symbols_and_respects_max_lines() {
+        let code = "\
+use std::fmt;
+
+pub const MAX_RETRIES: usize = 3;
+
+pub struct Worker {
+    id: usize,
+}
+
+impl Worker {
+    pub fn run(&self) -> usize {
+        let brace_str = \"}\";
+        let _ = brace_str;
+        if self.id > 0 {
+            return self.id;
+        }
+        0
+    }
+}
+";
+        let (start, end, slice) =
+            extract_symbol_slice("src/worker.rs", code, "MAX_RETRIES", 20).unwrap();
+        assert_eq!((start, end), (3, 3));
+        assert_eq!(slice, "3: pub const MAX_RETRIES: usize = 3;");
+
+        let (start, end, slice) =
+            extract_symbol_slice("src/worker.rs", code, "Worker", 20).unwrap();
+        assert_eq!((start, end), (5, 7));
+        assert!(slice.contains("5: pub struct Worker {"));
+        assert!(slice.contains("7: }"));
+
+        let (start, end, slice) = extract_symbol_slice("src/worker.rs", code, "run", 20).unwrap();
+        assert_eq!((start, end), (10, 17));
+        assert!(slice.contains("11:         let brace_str = \"}\";"));
+        assert!(slice.ends_with("17:     }"));
+
+        // Truncates cleanly when max_lines is smaller than the symbol body.
+        let (start, end, slice) = extract_symbol_slice("src/worker.rs", code, "run", 3).unwrap();
+        assert_eq!((start, end), (10, 12));
+        assert_eq!(slice.lines().count(), 3);
+
+        assert!(extract_symbol_slice("src/worker.rs", code, "missing_sym", 20).is_none());
+    }
+
+    #[test]
+    fn extract_symbol_slice_finds_typescript_and_js_symbols() {
+        let code = "\
+export interface ApiConfig {
+    baseUrl: string;
+    timeoutMs: number;
+}
+
+export class Client {
+    constructor(private cfg: ApiConfig) {}
+}
+
+export async function fetchItem(id: string): Promise<string> {
+    if (!id) {
+        throw new Error('missing');
+    }
+    return id;
+}
+
+export const DEFAULT_TIMEOUT = 5000;
+";
+        let (start, end, slice) =
+            extract_symbol_slice("src/api.ts", code, "ApiConfig", 20).unwrap();
+        assert_eq!((start, end), (1, 4));
+        assert!(slice.starts_with("1: export interface ApiConfig {"));
+
+        let (start, end, _) = extract_symbol_slice("src/api.ts", code, "Client", 20).unwrap();
+        assert_eq!((start, end), (6, 8));
+
+        let (start, end, slice) =
+            extract_symbol_slice("src/api.ts", code, "fetchItem", 20).unwrap();
+        assert_eq!((start, end), (10, 15));
+        assert!(slice.contains("15: }"));
+
+        let (start, end, slice) =
+            extract_symbol_slice("src/api.ts", code, "DEFAULT_TIMEOUT", 20).unwrap();
+        assert_eq!((start, end), (17, 17));
+        assert_eq!(slice, "17: export const DEFAULT_TIMEOUT = 5000;");
+    }
+
+    #[test]
+    fn extract_numbered_outline_adds_exact_line_numbers() {
+        let code = "\
+use std::io;
+
+pub fn greet(name: &str) {
+    if name.is_empty() {
+        return;
+    }
+}
+";
+        let outline = extract_numbered_outline("src/lib.rs", code);
+        assert!(outline.starts_with("src/lib.rs\n"));
+        assert!(outline.contains("L1: USE:use std::io;"));
+        assert!(outline.contains("L3: OUT FN:greet"));
+        assert!(outline.contains("L4: IF:if name.is_empty() {"));
+        assert!(outline.contains("L5: RET:return;"));
+    }
+
+    #[test]
+    fn extract_symbol_slice_handles_rust_lifetimes_and_array_types() {
+        let code = "\
+pub fn foo<'a>(s: &'a str) -> [u8; 4] {
+    let _ = s;
+    [b'a', b'\\n', 0, 1]
+}
+
+pub fn bar<'a, 'b>(
+    s: &'a str,
+    arr: [u8; 4],
+) -> [u8; 4]
+{
+    let _ = s;
+    arr
+}
+";
+        let (start, end, slice) = extract_symbol_slice("src/lib.rs", code, "foo", 20).unwrap();
+        assert_eq!((start, end), (1, 4));
+        assert!(slice.contains("1: pub fn foo<'a>(s: &'a str) -> [u8; 4] {"));
+        assert!(slice.contains("4: }"));
+
+        let (start, end, slice) = extract_symbol_slice("src/lib.rs", code, "bar", 20).unwrap();
+        assert_eq!((start, end), (6, 13));
+        assert!(slice.contains("6: pub fn bar<'a, 'b>("));
+        assert!(slice.contains("13: }"));
     }
 }

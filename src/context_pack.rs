@@ -1000,6 +1000,228 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+const SURGICAL_PREFLIGHT_MAX_BYTES: usize = 7_200;
+const SURGICAL_MAX_FILES: usize = 3;
+const SURGICAL_MAX_LSP_LINES: usize = 5;
+const SURGICAL_MAX_DIFF_BYTES: usize = 1_200;
+const SURGICAL_SYMBOL_SLICE_MAX_LINES: usize = 80;
+const SURGICAL_MAX_FILE_BYTES: u64 = 512 * 1024;
+const SURGICAL_FILE_EXTS: &[&str] = &[
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".astro", ".css", ".sql",
+];
+
+fn clean_path_token(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+        })
+        .trim_start_matches('@')
+        .trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return None;
+    }
+    // Strip optional :line or :line:col suffix.
+    let without_line = if let Some((head, tail)) = trimmed.rsplit_once(':') {
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            if let Some((head2, tail2)) = head.rsplit_once(':')
+                && !tail2.is_empty()
+                && tail2.chars().all(|c| c.is_ascii_digit())
+            {
+                head2
+            } else {
+                head
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let rel = without_line.strip_prefix("./").unwrap_or(without_line);
+    if rel.is_empty() || rel.starts_with('/') {
+        return None;
+    }
+    let has_slash = rel.contains('/');
+    let has_ext = SURGICAL_FILE_EXTS.iter().any(|ext| rel.ends_with(ext));
+    if !has_slash && !has_ext {
+        return None;
+    }
+    let path = Path::new(rel);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+fn is_symbol_candidate(token: &str) -> bool {
+    if token.len() < 4 {
+        return false;
+    }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let is_snake = token.contains('_') && has_lower;
+    let is_camel = has_upper && has_lower;
+    is_snake || is_camel
+}
+
+fn extract_prompt_files(root: &Path, prompt: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for raw in prompt.split_whitespace() {
+        if files.len() >= SURGICAL_MAX_FILES {
+            break;
+        }
+        let Some(rel) = clean_path_token(raw) else {
+            continue;
+        };
+        if files.contains(&rel) {
+            continue;
+        }
+        if root.join(&rel).is_file() {
+            files.push(rel);
+        }
+    }
+    files
+}
+
+fn extract_prompt_symbols(prompt: &str) -> Vec<String> {
+    let mut symbols = Vec::new();
+    let mut current = String::new();
+    for ch in prompt.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if is_symbol_candidate(&current) && !symbols.contains(&current) {
+                symbols.push(current.clone());
+            }
+            current.clear();
+        }
+    }
+    symbols
+}
+
+fn collect_lsp_lines(
+    root: &Path,
+    matched_files: &[String],
+    lsp_diags: &[(PathBuf, Vec<String>)],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !matched_files.is_empty() {
+        for (path, diags) in lsp_diags {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            let rel_str = rel.to_string_lossy();
+            let matches_file = matched_files.iter().any(|m| {
+                rel_str == m.as_str()
+                    || rel_str.ends_with(&format!("/{m}"))
+                    || m.ends_with(&format!("/{rel_str}"))
+            });
+            if matches_file {
+                for diag in diags {
+                    let trimmed = diag.trim();
+                    if !trimmed.is_empty() {
+                        lines.push(format!("{rel_str}: {trimmed}"));
+                        if lines.len() >= SURGICAL_MAX_LSP_LINES {
+                            return lines;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        for (path, diags) in lsp_diags {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            let rel_str = rel.to_string_lossy();
+            for diag in diags {
+                let trimmed = diag.trim();
+                if !trimmed.is_empty() {
+                    lines.push(format!("{rel_str}: {trimmed}"));
+                    if lines.len() >= SURGICAL_MAX_LSP_LINES {
+                        return lines;
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Build a surgical, token-bounded preflight context block from files/symbols
+/// mentioned in `prompt`, active LSP diagnostics, dev server crashes, and git diff.
+/// Returns `None` if nothing relevant was matched.
+pub fn surgical_preflight(
+    root: &Path,
+    prompt: &str,
+    lsp_diags: &[(PathBuf, Vec<String>)],
+    dev_crash: Option<&str>,
+) -> Option<String> {
+    let matched_files = extract_prompt_files(root, prompt);
+    let symbols = extract_prompt_symbols(prompt);
+    let mut sections = Vec::new();
+
+    for rel in &matched_files {
+        let abs = root.join(rel);
+        let Ok(meta) = fs::metadata(&abs) else {
+            continue;
+        };
+        if meta.len() > SURGICAL_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(code) = fs::read_to_string(&abs) else {
+            continue;
+        };
+
+        let mut slices = Vec::new();
+        for sym in &symbols {
+            if let Some((start, end, numbered)) = crate::codebase_index::extract_symbol_slice(
+                rel,
+                &code,
+                sym,
+                SURGICAL_SYMBOL_SLICE_MAX_LINES,
+            ) {
+                slices.push(format!("{rel} (L{start}-L{end} {sym}):\n{numbered}"));
+                if slices.len() >= 3 {
+                    break;
+                }
+            }
+        }
+
+        if slices.is_empty() {
+            let outline = crate::codebase_index::extract_numbered_outline(rel, &code);
+            if !outline.trim().is_empty() {
+                sections.push(outline);
+            }
+        } else {
+            sections.push(slices.join("\n\n"));
+        }
+    }
+
+    let lsp_lines = collect_lsp_lines(root, &matched_files, lsp_diags);
+    if !lsp_lines.is_empty() {
+        sections.push(format!("LSP diagnostics:\n{}", lsp_lines.join("\n")));
+    }
+
+    if let Some(crash) = dev_crash.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("Dev server crash:\n{crash}"));
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    if let Some(diff) = crate::codebase_index::summarize_git_diff(root, SURGICAL_MAX_DIFF_BYTES) {
+        sections.push(format!("Git diff:\n{diff}"));
+    }
+
+    let out = format!("Surgical preflight:\n{}", sections.join("\n\n"));
+    Some(clamp_summary(out, SURGICAL_PREFLIGHT_MAX_BYTES))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,5 +1531,97 @@ anyhow = "1"
         );
         let refreshed = cached_context_pack(dir.path());
         assert!(refreshed.summary.contains("Refreshed docs marker."));
+    }
+
+    #[test]
+    fn surgical_preflight_matches_file_and_symbol_slice() {
+        let dir = TempDir::new("surgical-symbol");
+        dir.write(
+            "src/sample.rs",
+            "pub fn helper_one() {\n    let x = 1;\n}\n\npub fn target_fn(a: i32) -> i32 {\n    a + 42\n}\n",
+        );
+        let diags = vec![(
+            dir.path().join("src/sample.rs"),
+            vec!["error[E0308]: mismatched types at L6".to_string()],
+        )];
+
+        let out = surgical_preflight(
+            dir.path(),
+            "Please fix `target_fn` in src/sample.rs:6",
+            &diags,
+            Some("panic: thread 'main' panicked"),
+        )
+        .expect("should produce surgical preflight");
+
+        assert!(out.contains("src/sample.rs (L5-L7 target_fn):"));
+        assert!(out.contains("5: pub fn target_fn(a: i32) -> i32 {"));
+        assert!(out.contains("6:     a + 42"));
+        assert!(!out.contains("helper_one"));
+        assert!(out.contains("LSP diagnostics:"));
+        assert!(out.contains("mismatched types"));
+        assert!(out.contains("Dev server crash:"));
+        assert!(out.contains("thread 'main' panicked"));
+    }
+
+    #[test]
+    fn surgical_preflight_respects_7200_byte_cap() {
+        let dir = TempDir::new("surgical-cap");
+        let mut big = String::from("pub fn huge_fn() {\n");
+        for i in 0..400 {
+            big.push_str(&format!("    let line_{i} = \"{}\";\n", "x".repeat(40)));
+        }
+        big.push_str("}\n");
+        dir.write("src/big.rs", &big);
+
+        let out = surgical_preflight(
+            dir.path(),
+            "Inspect huge_fn in src/big.rs",
+            &[],
+            Some(&"crash ".repeat(2000)),
+        )
+        .expect("should produce capped output");
+
+        assert!(
+            out.len() <= SURGICAL_PREFLIGHT_MAX_BYTES,
+            "expected <= {SURGICAL_PREFLIGHT_MAX_BYTES} bytes, got {}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn surgical_preflight_returns_none_on_empty_or_irrelevant_prompt() {
+        let dir = TempDir::new("surgical-none");
+        dir.write("src/real.rs", "pub fn real_fn() {}\n");
+
+        assert!(surgical_preflight(dir.path(), "", &[], None).is_none());
+        assert!(
+            surgical_preflight(
+                dir.path(),
+                "hello there, what is the weather today? check missing/file.rs",
+                &[],
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn clean_path_token_strips_leading_at_and_matches_preflight() {
+        assert_eq!(
+            clean_path_token("@src/foo.rs").as_deref(),
+            Some("src/foo.rs")
+        );
+        assert_eq!(
+            clean_path_token("`@src/foo.rs:12`").as_deref(),
+            Some("src/foo.rs")
+        );
+        assert_eq!(clean_path_token("@"), None);
+
+        let dir = TempDir::new("surgical-at-path");
+        dir.write("src/foo.rs", "pub fn at_target() -> i32 {\n    7\n}\n");
+        let out = surgical_preflight(dir.path(), "Fix @src/foo.rs", &[], None)
+            .expect("should match @-prefixed path");
+        assert!(out.contains("src/foo.rs"));
+        assert!(out.contains("at_target"));
     }
 }

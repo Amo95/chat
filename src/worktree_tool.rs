@@ -21,6 +21,8 @@ const TITLE_TOOL: &str = "set_title";
 const PROTOTYPE_CREATE_TOOL: &str = "prototype_create";
 const PROTOTYPE_OPEN_TOOL: &str = "prototype_open";
 const QUERY_CODEBASE_TOOL: &str = "query_codebase";
+const AST_SLICE_TOOL: &str = "ast_slice";
+const READ_SPILL_TOOL: &str = "read_spill";
 /// Longer titles are cut here; the thread list shows far less anyway.
 const TITLE_LIMIT: usize = 120;
 
@@ -373,6 +375,220 @@ fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, St
     }
 }
 
+const AST_SLICE_MAX_LINES: usize = 160;
+const AST_SLICE_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn describe_ast_slice() -> Value {
+    json!({
+        "name": AST_SLICE_TOOL,
+        "description": "Read a symbol, line range, or L1 outline of a file in the project or companion roots without loading the whole file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative or absolute path inside a project or companion folder."},
+                "symbol": {"type": "string", "description": "Optional symbol name (fn, struct, enum, class, def, etc.) to slice."},
+                "start_line": {"type": "integer", "description": "Optional 1-based start line (capped at 160 lines)."},
+                "end_line": {"type": "integer", "description": "Optional 1-based end line (capped at 160 lines)."}
+            },
+            "required": ["path"]
+        }
+    })
+}
+
+fn describe_read_spill() -> Value {
+    json!({
+        "name": READ_SPILL_TOOL,
+        "description": "Query a spilled tool output by handle using either a line range (<=120 lines) or a grep pattern (<=40 matches).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handle": {"type": "string", "description": "Spill handle returned by the output spill firewall."},
+                "start_line": {"type": "integer", "description": "Optional 1-based start line."},
+                "end_line": {"type": "integer", "description": "Optional 1-based end line."},
+                "query": {"type": "string", "description": "Optional case-insensitive substring to grep with 2 lines of context."}
+            },
+            "required": ["handle"]
+        }
+    })
+}
+
+fn resolve_file_in_roots(raw_path: &str, folders: &[PathBuf]) -> Result<(String, String), String> {
+    if folders.is_empty() {
+        return Err("No project folder is open for this thread.".to_owned());
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("`path` must be a non-empty file path.".to_owned());
+    }
+    let req = Path::new(trimmed);
+
+    for root in folders {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        let candidate = if req.is_absolute() {
+            req.to_path_buf()
+        } else {
+            canon_root.join(req)
+        };
+        let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_target.starts_with(&canon_root) {
+            continue;
+        }
+        let meta = std::fs::metadata(&canon_target)
+            .map_err(|e| format!("Failed to stat {trimmed:?}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{trimmed:?} is not a regular file."));
+        }
+        if meta.len() > AST_SLICE_MAX_FILE_BYTES {
+            return Err(format!("{trimmed:?} exceeds the 16 MiB read limit."));
+        }
+        let bytes = std::fs::read(&canon_target)
+            .map_err(|e| format!("Failed to read {trimmed:?}: {e}"))?;
+        if bytes.contains(&0) {
+            return Err(format!("File {trimmed:?} appears to be binary."));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("File {trimmed:?} is not valid UTF-8."))?;
+        let rel = canon_target
+            .strip_prefix(&canon_root)
+            .unwrap_or(&canon_target)
+            .to_string_lossy()
+            .into_owned();
+        return Ok((rel, text));
+    }
+
+    Err(format!(
+        "Path {trimmed:?} was not found inside any open project or companion folder."
+    ))
+}
+
+#[cfg(test)]
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(ident) {
+        let start = offset + pos;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_ident_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn format_line_slice(
+    rel_path: &str,
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    label: Option<&str>,
+) -> String {
+    let total = lines.len();
+    let clamped_end = end.min(start.saturating_add(AST_SLICE_MAX_LINES - 1)).min(total);
+    let truncated = clamped_end < end.min(total);
+    let mut out = vec![format!(
+        "{} ({}lines {}..={} of {}{})",
+        rel_path,
+        label.map(|s| format!("symbol {s}, ")).unwrap_or_default(),
+        start,
+        clamped_end,
+        total,
+        if truncated { ", capped at 160 lines" } else { "" }
+    )];
+    for idx in (start - 1)..clamped_end {
+        out.push(format!("{}: {}", idx + 1, lines[idx]));
+    }
+    out.join("\n")
+}
+
+fn handle_ast_slice(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "`path` is required.".to_owned())?;
+    let (rel_path, content) = resolve_file_in_roots(raw_path, folders)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+
+    let symbol = args
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let end_line = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+
+    if let Some(sym) = symbol {
+        let Some((start, end, numbered)) =
+            crate::codebase_index::extract_symbol_slice(&rel_path, &content, sym, AST_SLICE_MAX_LINES)
+        else {
+            return Err(format!("Symbol {sym:?} not found in {rel_path}."));
+        };
+        return Ok(format!(
+            "{rel_path} (symbol {sym}, lines {start}..={end} of {total_lines})\n{numbered}"
+        ));
+    }
+
+    if start_line.is_none() && end_line.is_none() {
+        return Ok(crate::codebase_index::extract_l1(&rel_path, &content));
+    }
+
+    if total_lines == 0 {
+        return Ok(format!("{rel_path} (empty file)"));
+    }
+    let start = start_line.unwrap_or(1).max(1);
+    if start > total_lines {
+        return Err(format!(
+            "Requested start_line={start} exceeds {rel_path} length ({total_lines} lines)."
+        ));
+    }
+    let end = end_line
+        .unwrap_or_else(|| start.saturating_add(AST_SLICE_MAX_LINES - 1))
+        .min(total_lines);
+    if end < start {
+        return Err(format!(
+            "end_line ({end}) must be >= start_line ({start})."
+        ));
+    }
+    Ok(format_line_slice(&rel_path, &lines, start, end, None))
+}
+
+fn handle_read_spill(args: &Value) -> Result<String, String> {
+    let handle = args
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`handle` is required.".to_owned())?;
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let end_line = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let query = args.get("query").and_then(Value::as_str);
+    crate::spill_firewall::query_spill(handle, start_line, end_line, query)
+}
+
 /// Answer one JSON-RPC message; `None` for notifications.
 fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) -> Option<Value> {
     let id = message.get("id")?.clone();
@@ -390,11 +606,21 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
                 tools.push(describe());
                 tools.extend(describe_prototypes());
                 tools.push(describe_query_codebase());
+                tools.push(describe_ast_slice());
             }
+            tools.push(describe_read_spill());
             if folders.len() > 1 {
                 tools.extend(crate::companion::describe_tools());
             }
             json!({"tools": tools})
+        }
+        "tools/call" if message["params"]["name"] == AST_SLICE_TOOL => {
+            let outcome = handle_ast_slice(&message["params"]["arguments"], folders);
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == READ_SPILL_TOOL => {
+            let outcome = handle_read_spill(&message["params"]["arguments"]);
+            tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == QUERY_CODEBASE_TOOL => {
             let outcome = handle_query_codebase(&message["params"]["arguments"], folders);
@@ -605,6 +831,8 @@ mod tests {
                 PROTOTYPE_CREATE_TOOL,
                 PROTOTYPE_OPEN_TOOL,
                 QUERY_CODEBASE_TOOL,
+                AST_SLICE_TOOL,
+                READ_SPILL_TOOL,
             ]
         );
         for schema in list["result"]["tools"].as_array().unwrap() {
@@ -623,7 +851,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 2);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": TOOL, "arguments": {}}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(call["result"]["isError"], true);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": TITLE_TOOL, "arguments": {"title": "  "}}}), Path::new("/nope"), 1, &folders).unwrap();
@@ -861,6 +1089,155 @@ mod tests {
         )
         .unwrap();
         assert_eq!(no_folder["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ast_slice_and_read_spill_work_via_mcp_handle() {
+        let base = std::env::temp_dir().join(format!("chat-wt-ast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary");
+        std::fs::create_dir_all(primary.join("src")).unwrap();
+        std::fs::write(
+            primary.join("src/lib.rs"),
+            "pub struct Widget {\n    pub id: usize,\n}\n\npub fn build_widget(id: usize) -> Widget {\n    Widget { id }\n}\n",
+        )
+        .unwrap();
+        let folders = [primary.clone()];
+
+        // L1 outline when no symbol or line range is given.
+        let l1 = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": AST_SLICE_TOOL, "arguments": {"path": "src/lib.rs"}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(l1["result"]["isError"], false);
+        let l1_text = l1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(l1_text.contains("Widget"));
+
+        // Symbol slice.
+        let sym = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {"name": AST_SLICE_TOOL, "arguments": {"path": "src/lib.rs", "symbol": "build_widget"}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(sym["result"]["isError"], false);
+        let sym_text = sym["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(sym_text.contains("5: pub fn build_widget"));
+        assert!(sym_text.contains("7: }"));
+        assert!(!sym_text.contains("pub struct Widget"));
+
+        // Line range slice.
+        let range = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {"name": AST_SLICE_TOOL, "arguments": {"path": "src/lib.rs", "start_line": 1, "end_line": 3}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(range["result"]["isError"], false);
+        assert!(range["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("1: pub struct Widget"));
+
+        // Path traversal rejected.
+        let escape = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {"name": AST_SLICE_TOOL, "arguments": {"path": "../outside.rs"}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(escape["result"]["isError"], true);
+
+        // read_spill integration.
+        let summary = crate::spill_firewall::spill_text("wt-test", "alpha\nbeta\ngamma\n");
+        let spill = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": {"name": READ_SPILL_TOOL, "arguments": {"handle": summary.handle, "query": "beta"}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(spill["result"]["isError"], false);
+        assert!(spill["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("2> beta"));
+
+        let _ = std::fs::remove_file(
+            crate::spill_firewall::spill_dir().join(format!("{}.txt", summary.handle)),
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn contains_ident_handles_multibyte_utf8_without_panic() {
+        assert!(!contains_ident("aα", "α"));
+        assert!(contains_ident("aα α", "α"));
+        assert!(contains_ident("α_1 α", "α"));
+    }
+
+    #[test]
+    fn ast_slice_skips_param_and_return_type_false_matches() {
+        let base = std::env::temp_dir().join(format!("chat-wt-ast-decl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary");
+        std::fs::create_dir_all(primary.join("src")).unwrap();
+        std::fs::write(
+            primary.join("src/lib.rs"),
+            "pub fn helper(w: Widget) -> Widget {\n    w\n}\n\npub struct Widget {\n    pub id: usize,\n}\n",
+        )
+        .unwrap();
+        let folders = [primary];
+
+        let sym = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "tools/call",
+                "params": {"name": AST_SLICE_TOOL, "arguments": {"path": "src/lib.rs", "symbol": "Widget"}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(sym["result"]["isError"], false);
+        let text = sym["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("5: pub struct Widget {"));
+        assert!(!text.contains("pub fn helper"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
