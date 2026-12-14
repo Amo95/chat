@@ -53,6 +53,8 @@ pub struct ProjectRunConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_detected: bool,
+    #[serde(default)]
+    pub from_repo_config: bool,
 }
 
 impl ProjectRunConfig {
@@ -114,14 +116,39 @@ impl ManagedDevProcess {
 
     pub fn terminate(&mut self) {
         terminate_pid_group(self.pid);
-        let _ = self.child.try_wait();
+        let deadline = Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        kill_pid_group(self.pid);
+        let _ = self.child.wait();
     }
 }
 
 impl Drop for ManagedDevProcess {
     fn drop(&mut self) {
-        terminate_pid_group(self.pid);
+        if self.child.try_wait().is_ok_and(|s| s.is_none()) {
+            self.terminate();
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveCrash {
+    pub root: PathBuf,
+    pub summary: String,
+    pub trace_excerpt: String,
+    pub file_hint: Option<PathBuf>,
+    pub line_hint: Option<usize>,
+    pub at_unix_ms: i64,
 }
 
 #[derive(Default)]
@@ -130,6 +157,7 @@ pub struct DevServerManager {
     pub external_ports: HashMap<u16, ExternalListener>,
     pub logs: HashMap<PathBuf, VecDeque<String>>,
     pub last_error: HashMap<PathBuf, String>,
+    pub live_crashes: HashMap<PathBuf, LiveCrash>,
     pub rx: Option<mpsc::Receiver<DevServerEvent>>,
     tx: Option<mpsc::Sender<DevServerEvent>>,
 }
@@ -148,12 +176,35 @@ impl DevServerManager {
     pub fn push_log(&mut self, root: &Path, line: &str) {
         let stamp = chrono::Local::now().format("%H:%M:%S%.3f");
         let lines = self.logs.entry(root.to_path_buf()).or_default();
+        let mut detected: Option<(String, Option<PathBuf>, Option<usize>)> = None;
         for part in line.lines() {
             lines.push_back(format!("{stamp}  {part}"));
+            if let Some(hit) = detect_crash_in_line(root, part) {
+                detected = Some(hit);
+            }
         }
         while lines.len() > DEV_LOG_LINES {
             lines.pop_front();
         }
+        if let Some((summary, file_hint, line_hint)) = detected {
+            let skip = lines.len().saturating_sub(15);
+            let trace_excerpt = lines.iter().skip(skip).cloned().collect::<Vec<_>>().join("\n");
+            self.live_crashes.insert(
+                root.to_path_buf(),
+                LiveCrash {
+                    root: root.to_path_buf(),
+                    summary,
+                    trace_excerpt,
+                    file_hint,
+                    line_hint,
+                    at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                },
+            );
+        }
+    }
+
+    pub fn dismiss_crash(&mut self, root: &Path) {
+        self.live_crashes.remove(root);
     }
 
     pub fn status_for(&self, root: &Path, config: Option<&ProjectRunConfig>) -> RootRuntimeStatus {
@@ -214,6 +265,7 @@ impl DevServerManager {
         }
 
         self.last_error.remove(root);
+        self.live_crashes.remove(root);
         self.push_log(root, &format!("$ {shell_cmd} (pid {pid})"));
         self.managed.insert(
             root_buf,
@@ -279,6 +331,19 @@ pub fn terminate_pid_group(pid: u32) {
             .status();
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+}
+
+/// Send SIGKILL to an entire process group (`-pid`), or to `pid` directly.
+pub fn kill_pid_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
             .status();
     }
 }
@@ -372,6 +437,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
             default_port: parsed.port,
             env: parsed.env,
             auto_detected: true,
+            from_repo_config: true,
         });
     }
 
@@ -453,6 +519,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
                 default_port,
                 env: BTreeMap::new(),
                 auto_detected: true,
+                from_repo_config: false,
             });
         }
     }
@@ -466,6 +533,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
             default_port: Some(8080),
             env: BTreeMap::new(),
             auto_detected: true,
+            from_repo_config: false,
         });
     }
 
@@ -478,6 +546,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
             default_port: Some(8080),
             env: BTreeMap::new(),
             auto_detected: true,
+            from_repo_config: false,
         });
     }
 
@@ -490,6 +559,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
             default_port: Some(8000),
             env: BTreeMap::new(),
             auto_detected: true,
+            from_repo_config: false,
         });
     }
     if root.join("pyproject.toml").exists() || root.join("requirements.txt").exists() {
@@ -507,6 +577,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
                 default_port: Some(8000),
                 env: BTreeMap::new(),
                 auto_detected: true,
+                from_repo_config: false,
             });
         }
         if py_deps.contains("flask") {
@@ -517,6 +588,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
                 default_port: Some(5000),
                 env: BTreeMap::new(),
                 auto_detected: true,
+                from_repo_config: false,
             });
         }
     }
@@ -573,6 +645,133 @@ pub fn build_launch_command(config: &ProjectRunConfig) -> (String, Vec<(String, 
     (cmd, envs)
 }
 
+const CRASH_SIGNATURES: &[&str] = &[
+    "panic!",
+    "panicked at",
+    "TypeError:",
+    "SyntaxError:",
+    "ReferenceError:",
+    "UnhandledRejection",
+    "HTTP 500",
+    "500 Internal Server Error",
+    "Traceback (most recent call last)",
+    "error[E",
+    "Build failed",
+];
+
+fn is_crash_line(trimmed: &str) -> bool {
+    if CRASH_SIGNATURES.iter().any(|sig| trimmed.contains(sig)) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("info")
+        || lower.starts_with("[info]")
+        || lower.starts_with("debug")
+        || lower.starts_with("[debug]")
+    {
+        return false;
+    }
+    trimmed.starts_with("Error:") || trimmed.contains(" Error:")
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_path_line(root: &Path, text: &str) -> (Option<PathBuf>, Option<usize>) {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return (None, None);
+    };
+    for raw in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '[' | ']' | '<' | '>')
+    }) {
+        let token = raw
+            .trim_start_matches('(')
+            .strip_prefix("file://")
+            .unwrap_or_else(|| raw.trim_start_matches('('));
+        if token.is_empty()
+            || token.starts_with("http://")
+            || token.starts_with("https://")
+            || token.starts_with("ws://")
+            || token.starts_with("wss://")
+        {
+            continue;
+        }
+        // Format: file.tsx(12,5)
+        let (path_part, line_no) = if let Some((p, rest)) = token.split_once('(')
+            && let Some(line_str) = rest.split([',', ')']).next()
+            && let Ok(n) = line_str.parse::<usize>()
+        {
+            (p, n)
+        } else {
+            let trimmed = token.trim_end_matches([')', ':', ',']);
+            let mut parts = trimmed.split(':');
+            let Some(p) = parts.next() else {
+                continue;
+            };
+            let Some(line_part) = parts.next() else {
+                continue;
+            };
+            let Ok(n) = line_part.parse::<usize>() else {
+                continue;
+            };
+            (p, n)
+        };
+        if line_no == 0 {
+            continue;
+        }
+        // Require a file extension with at least one letter so IP:port or HH:MM:SS are ignored.
+        let Some(ext) = Path::new(path_part).extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let p = Path::new(path_part);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        if let Ok(canon_target) = std::fs::canonicalize(&resolved)
+            && canon_target.starts_with(&canon_root)
+        {
+            return (Some(canon_target), Some(line_no));
+        }
+    }
+    (None, None)
+}
+
+/// Detect a runtime crash or build error signature in a dev-server output line
+/// and extract `(summary, file_hint, line_hint)` when a `path:line` pattern is present.
+pub fn detect_crash_in_line(
+    root: &Path,
+    line: &str,
+) -> Option<(String, Option<PathBuf>, Option<usize>)> {
+    let clean = strip_ansi(line);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || !is_crash_line(trimmed) {
+        return None;
+    }
+    let summary: String = trimmed.chars().take(180).collect();
+    let (file_hint, line_hint) = extract_path_line(root, trimmed);
+    Some((summary, file_hint, line_hint))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +807,7 @@ mod tests {
             default_port: Some(5173),
             env: BTreeMap::new(),
             auto_detected: true,
+            from_repo_config: false,
         };
         let (cmd, envs) = build_launch_command(&cfg);
         assert_eq!(cmd, "bun run dev --port 5174");
@@ -655,6 +855,7 @@ mod tests {
             default_port: Some(5173),
             env: BTreeMap::new(),
             auto_detected: true,
+            from_repo_config: false,
         };
 
         assert_eq!(mgr.status_for(&root, Some(&cfg)), RootRuntimeStatus::Stopped);
@@ -686,6 +887,7 @@ mod tests {
             default_port: Some(3000),
             env: BTreeMap::new(),
             auto_detected: true,
+            from_repo_config: false,
         };
         let (cmd, envs) = build_launch_command(&npm_cfg);
         assert_eq!(cmd, "npm run dev -- --port 4000");
@@ -698,6 +900,7 @@ mod tests {
             default_port: Some(3000),
             env: BTreeMap::new(),
             auto_detected: false,
+            from_repo_config: false,
         };
         let (cmd2, _) = build_launch_command(&next_cfg);
         assert_eq!(cmd2, "npx next dev -p 3005");
@@ -716,5 +919,96 @@ mod tests {
                 port: 3000,
             })
         );
+    }
+
+    #[test]
+    fn detect_crash_in_line_matches_rust_panic_js_typeerror_http_500_and_ignores_info() {
+        let dir = std::env::temp_dir().join(format!("chat-crash-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("src/App.tsx"), "export function App() {}\n").unwrap();
+        let canon_root = std::fs::canonicalize(&dir).unwrap();
+
+        let panic_line = "thread 'main' panicked at src/main.rs:42:5: index out of bounds";
+        let (summary, file, line) = detect_crash_in_line(&dir, panic_line).expect("rust panic");
+        assert!(summary.contains("panicked at"));
+        assert_eq!(file, Some(canon_root.join("src/main.rs")));
+        assert_eq!(line, Some(42));
+
+        let js_line = format!(
+            "TypeError: Cannot read properties of undefined at {}/src/App.tsx:15:23",
+            dir.display()
+        );
+        let (summary, file, line) = detect_crash_in_line(&dir, &js_line).expect("js typeerror");
+        assert!(summary.contains("TypeError:"));
+        assert_eq!(file, Some(canon_root.join("src/App.tsx")));
+        assert_eq!(line, Some(15));
+
+        let ts_paren_line = "Error: TS2322 at src/App.tsx(12,5): Type 'string' is not assignable";
+        let (_, file, line) = detect_crash_in_line(&dir, ts_paren_line).expect("ts paren");
+        assert_eq!(file, Some(canon_root.join("src/App.tsx")));
+        assert_eq!(line, Some(12));
+
+        // Path traversal outside root must be rejected.
+        let escape_line = "Error: leak at ../../etc/passwd:1:1";
+        let (_, file, line) = detect_crash_in_line(&dir, escape_line).expect("error matched");
+        assert_eq!(file, None);
+        assert_eq!(line, None);
+
+        let http_line = "GET /api/users -> HTTP 500 Internal Server Error";
+        let (summary, file, line) = detect_crash_in_line(&dir, http_line).expect("http 500");
+        assert!(summary.contains("HTTP 500"));
+        assert_eq!(file, None);
+        assert_eq!(line, None);
+
+        let info_line = "Server listening on http://localhost:3000 (12:34:56)";
+        assert_eq!(detect_crash_in_line(&dir, info_line), None);
+        assert_eq!(detect_crash_in_line(&dir, "[INFO] Error: 0 errors found"), None);
+        assert_eq!(detect_crash_in_line(&dir, "onError: handler registered"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_log_records_and_dismisses_live_crash() {
+        let dir = std::env::temp_dir().join(format!("chat-live-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/server.ts"), "console.log('hi');\n").unwrap();
+        let canon_root = std::fs::canonicalize(&dir).unwrap();
+
+        let mut mgr = DevServerManager::default();
+        mgr.push_log(&dir, "starting server...");
+        mgr.push_log(&dir, "Error: boom at src/server.ts:99:1");
+        let crash = mgr.live_crashes.get(&dir).expect("crash recorded");
+        assert_eq!(crash.file_hint, Some(canon_root.join("src/server.ts")));
+        assert_eq!(crash.line_hint, Some(99));
+        assert!(crash.trace_excerpt.contains("starting server..."));
+        assert!(crash.trace_excerpt.contains("Error: boom"));
+
+        mgr.dismiss_crash(&dir);
+        assert!(!mgr.live_crashes.contains_key(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_run_config_marks_from_repo_config() {
+        let dir = std::env::temp_dir().join(format!("chat-repo-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".chat")).unwrap();
+        std::fs::write(
+            dir.join(".chat/run.json"),
+            r#"{"role":"backend","command":"cargo run","port":9090}"#,
+        )
+        .unwrap();
+
+        let cfg = detect_run_config(&dir).unwrap();
+        assert!(cfg.from_repo_config);
+        assert_eq!(cfg.role, ProjectRole::Backend);
+        assert_eq!(cfg.effective_port(), Some(9090));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

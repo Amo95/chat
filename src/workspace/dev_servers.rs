@@ -16,6 +16,49 @@ fn folder(root: &Path) -> String {
     crate::model::folder_name(root)
 }
 
+fn resolve_crash_file(
+    crash_root: &Path,
+    active_roots: &[PathBuf],
+    hint: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(active_roots.len() + 1);
+    roots.push(crash_root.to_path_buf());
+    for r in active_roots {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
+
+    if hint.is_absolute() {
+        let Ok(canon_hint) = std::fs::canonicalize(hint) else {
+            return None;
+        };
+        if !canon_hint.is_file() {
+            return None;
+        }
+        for r in &roots {
+            if let Ok(canon_root) = std::fs::canonicalize(r)
+                && canon_hint.starts_with(&canon_root)
+            {
+                return Some((canon_root, canon_hint));
+            }
+        }
+        return None;
+    }
+
+    for r in &roots {
+        let candidate = r.join(hint);
+        if let Ok(canon_root) = std::fs::canonicalize(r)
+            && let Ok(canon_target) = std::fs::canonicalize(&candidate)
+            && canon_target.starts_with(&canon_root)
+            && canon_target.is_file()
+        {
+            return Some((canon_root, canon_target));
+        }
+    }
+    None
+}
+
 fn role_colors(role: ProjectRole, colors: Palette) -> (u32, u32) {
     match role {
         ProjectRole::Frontend => (colors.blue, colors.blue_tint),
@@ -339,7 +382,20 @@ impl Workspace {
         cx.notify();
     }
 
+    fn clear_external_port_for_root(&mut self, root: &Path) {
+        if let Some(port) = self.dev_servers.managed.get(root).and_then(|p| p.port) {
+            self.dev_servers.external_ports.remove(&port);
+        }
+        if let Some(port) = self
+            .effective_run_config(root)
+            .and_then(|c| c.effective_port())
+        {
+            self.dev_servers.external_ports.remove(&port);
+        }
+    }
+
     pub(super) fn stop_dev_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.clear_external_port_for_root(root);
         self.dev_servers.stop(root);
         self.dev_servers.last_error.remove(root);
         self.refresh_dev_ports(cx);
@@ -347,6 +403,7 @@ impl Workspace {
     }
 
     pub(super) fn restart_dev_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.clear_external_port_for_root(root);
         self.dev_servers.stop(root);
         self.start_dev_root(root, cx);
     }
@@ -357,26 +414,38 @@ impl Workspace {
         pid: u32,
         cx: &mut Context<Self>,
     ) {
-        let ok = crate::dev_server::stop_external_pid(pid);
-        if ok {
-            self.dev_servers.last_error.remove(root);
-            self.dev_servers
-                .push_log(root, &format!("Sent SIGTERM to external process (pid {pid})"));
-            cx.spawn(async move |this, cx| {
+        self.clear_external_port_for_root(root);
+        self.dev_servers.last_error.remove(root);
+        let root_buf = root.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move { crate::dev_server::stop_external_pid(pid) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if ok {
+                    s.dev_servers.push_log(
+                        &root_buf,
+                        &format!("Sent SIGTERM to external process (pid {pid})"),
+                    );
+                } else {
+                    s.dev_servers.last_error.insert(
+                        root_buf.clone(),
+                        format!("Could not stop external process (PID {pid})"),
+                    );
+                }
+                cx.notify();
+            });
+            if ok {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
                 let _ = this.update(cx, |s, cx| {
                     s.refresh_dev_ports(cx);
                 });
-            })
-            .detach();
-        } else {
-            self.dev_servers.last_error.insert(
-                root.to_path_buf(),
-                format!("Could not stop external process (PID {pid})"),
-            );
-        }
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -395,6 +464,7 @@ impl Workspace {
 
     pub(super) fn stop_all_dev_roots(&mut self, cx: &mut Context<Self>) {
         for root in self.active_roots() {
+            self.clear_external_port_for_root(&root);
             self.dev_servers.stop(&root);
             self.dev_servers.last_error.remove(&root);
         }
@@ -646,6 +716,7 @@ impl Workspace {
             default_port: existing.as_ref().and_then(|c| c.default_port),
             env: existing.map(|c| c.env).unwrap_or_default(),
             auto_detected: false,
+            from_repo_config: false,
         };
         self.dev_servers.last_error.remove(root);
         self.dev_config_editing = None;
@@ -654,6 +725,104 @@ impl Workspace {
         self.dev_port_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.save_run_config(root.to_path_buf(), cfg, cx);
+    }
+
+    /// Most recent live dev-server crash across the current project's active roots.
+    pub(super) fn active_live_crash(&self) -> Option<crate::dev_server::LiveCrash> {
+        self.active_roots()
+            .into_iter()
+            .filter_map(|root| self.dev_servers.live_crashes.get(&root))
+            .max_by_key(|crash| crash.at_unix_ms)
+            .cloned()
+    }
+
+    /// Dismiss the crash badge, switch to Chat, and populate the composer with a
+    /// compact (<1,000-token) fix prompt including trace and file/line context.
+    pub(super) fn fix_live_crash(
+        &mut self,
+        crash: crate::dev_server::LiveCrash,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dev_servers.dismiss_crash(&crash.root);
+
+        let mut prompt = format!(
+            "Fix this live dev-server crash in `{}`:\n\nSummary: {}\n",
+            folder(&crash.root),
+            crash.summary.trim()
+        );
+
+        let trace = crash.trace_excerpt.trim();
+        if !trace.is_empty() {
+            let capped_trace: String = trace.chars().take(1200).collect();
+            prompt.push_str("\nTrace:\n```\n");
+            prompt.push_str(&capped_trace);
+            if !capped_trace.ends_with('\n') {
+                prompt.push('\n');
+            }
+            prompt.push_str("```\n");
+        }
+
+        if let Some(hint) = &crash.file_hint {
+            let roots = self.active_roots();
+            let resolved = resolve_crash_file(&crash.root, &roots, hint);
+            if let Some((matched_root, full_path)) = resolved
+                && std::fs::metadata(&full_path).is_ok_and(|m| m.len() <= 256 * 1024)
+                && let Ok(content) = std::fs::read_to_string(&full_path)
+            {
+                let rel = full_path
+                    .strip_prefix(&matched_root)
+                    .unwrap_or(&full_path)
+                    .to_string_lossy()
+                    .to_string();
+                let snippet = if let Some(line_no) = crash.line_hint {
+                    let all_lines: Vec<&str> = content.lines().collect();
+                    if line_no >= 1 && line_no <= all_lines.len() {
+                        let start = line_no.saturating_sub(25).max(1);
+                        let end = (start + 59).min(all_lines.len());
+                        let mut block = String::new();
+                        for idx in start..=end {
+                            block.push_str(&format!("L{idx}: {}\n", all_lines[idx - 1]));
+                        }
+                        block
+                    } else {
+                        let outline = crate::codebase_index::extract_numbered_outline(&rel, &content);
+                        outline.lines().take(60).collect::<Vec<_>>().join("\n")
+                    }
+                } else {
+                    let outline = crate::codebase_index::extract_numbered_outline(&rel, &content);
+                    outline.lines().take(60).collect::<Vec<_>>().join("\n")
+                };
+
+                let capped_snippet: String = snippet.chars().take(1600).collect();
+                if !capped_snippet.trim().is_empty() {
+                    prompt.push_str(&format!("\nContext (`{rel}`):\n```\n{capped_snippet}"));
+                    if !capped_snippet.ends_with('\n') {
+                        prompt.push('\n');
+                    }
+                    prompt.push_str("```\n");
+                }
+            }
+        }
+
+        self.active = 0;
+        self.composer.update(cx, |input, cx| {
+            let existing = input.value().to_string();
+            if existing.trim().is_empty() {
+                input.set_value(prompt, window, cx);
+            } else {
+                let sep = if existing.ends_with("\n\n") {
+                    ""
+                } else if existing.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                input.set_value(format!("{existing}{sep}{prompt}"), window, cx);
+            }
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     /// Status bar button for project dev servers.
@@ -811,7 +980,25 @@ impl Workspace {
                                                 s.cycle_dev_role(&root_role, cx);
                                             })),
                                         )
-                                    }),
+                                    })
+                                    .when(
+                                        cfg.as_ref().is_some_and(|c| c.from_repo_config),
+                                        |s| {
+                                            s.child(
+                                                div()
+                                                    .h(px(20.))
+                                                    .px(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_shrink_0()
+                                                    .rounded(px(colors.corner(5.)))
+                                                    .bg(rgb(colors.hover))
+                                                    .text_color(rgb(colors.quiet))
+                                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                                    .child("repo .chat/run.json"),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 row()
