@@ -2489,6 +2489,28 @@ impl Workspace {
         }))
     }
 
+    fn token_efficiency_switch(
+        &self,
+        id: &'static str,
+        checked: bool,
+        apply: fn(&mut Settings, bool),
+        reconnect: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let this = cx.weak_entity();
+        row().child(Switch::new(id).checked(checked).on_click(move |on, _, cx| {
+            let on = *on;
+            let _ = this.update(cx, |s, cx| {
+                apply(&mut s.settings, on);
+                let _ = s.settings.save();
+                if reconnect {
+                    s.reconnect_idle_sessions(cx);
+                }
+                cx.notify();
+            });
+        }))
+    }
+
     fn format_token_cap(tokens: u64) -> String {
         if tokens.is_multiple_of(1_000) {
             format!("{}K", tokens / 1_000)
@@ -2913,6 +2935,62 @@ impl Workspace {
                 "Auto-handoff token cap",
                 "Maximum context tokens before auto-handoff triggers (clamped between 50K and 1000K).",
                 self.auto_handoff_tokens_picker(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Token Efficiency",
+                "Single-meta-tool MCP proxy",
+                "Route MCP servers through a single opt-in meta-tool proxy to save tool-schema tokens.",
+                self.token_efficiency_switch(
+                    "pref-mcp-proxy",
+                    self.settings.mcp_proxy,
+                    |s, on| s.mcp_proxy = on,
+                    true,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Token Efficiency",
+                "Output spill firewall",
+                "Summarize or spill oversized tool outputs to disk instead of flooding context.",
+                self.token_efficiency_switch(
+                    "pref-spill-firewall",
+                    self.settings.spill_firewall,
+                    |s, on| s.spill_firewall = on,
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Token Efficiency",
+                "Surgical pre-flight injection",
+                "Pre-inject mentioned symbols, diagnostics, and diffs before a turn starts.",
+                self.token_efficiency_switch(
+                    "pref-surgical-preflight",
+                    self.settings.surgical_preflight,
+                    |s, on| s.surgical_preflight = on,
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Token Efficiency",
+                "Zero-token shadow verifier",
+                "Run zero-token post-edit verification checks automatically.",
+                self.token_efficiency_switch(
+                    "pref-shadow-verifier",
+                    self.settings.shadow_verifier,
+                    |s, on| s.shadow_verifier = on,
+                    false,
+                    cx,
+                )
+                .into_any_element(),
             ),
             row(
                 Chat,

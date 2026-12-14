@@ -687,6 +687,21 @@ pub struct Settings {
     /// mode the user last picked for it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_picks: BTreeMap<String, Vec<(String, String)>>,
+    /// Route MCP servers through a single opt-in meta-tool proxy to save tool-schema tokens.
+    #[serde(default)]
+    pub mcp_proxy: bool,
+    /// Summarize or spill oversized tool outputs to disk instead of flooding context.
+    #[serde(default = "default_true")]
+    pub spill_firewall: bool,
+    /// Pre-inject mentioned symbols, diagnostics, and diffs before a turn starts.
+    #[serde(default = "default_true")]
+    pub surgical_preflight: bool,
+    /// Run zero-token post-edit verification checks automatically.
+    #[serde(default = "default_true")]
+    pub shadow_verifier: bool,
+    /// Per-project MCP server names disabled for threads in that project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disabled_mcp_servers: BTreeMap<PathBuf, Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -743,6 +758,11 @@ impl Default for Settings {
             project_disabled_skills: BTreeMap::new(),
             project_disabled_mcps: BTreeMap::new(),
             agent_picks: BTreeMap::new(),
+            mcp_proxy: false,
+            spill_firewall: true,
+            surgical_preflight: true,
+            shadow_verifier: true,
+            disabled_mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -1505,5 +1525,44 @@ mod tests {
         assert_eq!(ThemePreset::OpenCode.label(), "OpenCode");
         assert_eq!(ThemePreset::OpenCode.subtitle(), "Warm near-black");
         assert_eq!(ThemePreset::ALL.len(), 16);
+    }
+
+    #[test]
+    fn token_efficiency_settings_defaults_and_round_trip_with_missing_fields() {
+        let from_empty: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!from_empty.mcp_proxy);
+        assert!(from_empty.spill_firewall);
+        assert!(from_empty.surgical_preflight);
+        assert!(from_empty.shadow_verifier);
+        assert!(from_empty.disabled_mcp_servers.is_empty());
+
+        let defaults = Settings::default();
+        assert!(!defaults.mcp_proxy);
+        assert!(defaults.spill_firewall);
+        assert!(defaults.surgical_preflight);
+        assert!(defaults.shadow_verifier);
+        assert!(defaults.disabled_mcp_servers.is_empty());
+
+        let mut custom = Settings {
+            mcp_proxy: true,
+            spill_firewall: false,
+            surgical_preflight: false,
+            shadow_verifier: false,
+            ..Default::default()
+        };
+        custom
+            .disabled_mcp_servers
+            .insert(PathBuf::from("/repo"), vec!["noisy-mcp".to_string()]);
+
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert!(restored.mcp_proxy);
+        assert!(!restored.spill_firewall);
+        assert!(!restored.surgical_preflight);
+        assert!(!restored.shadow_verifier);
+        assert_eq!(
+            restored.disabled_mcp_servers.get(&PathBuf::from("/repo")),
+            Some(&vec!["noisy-mcp".to_string()])
+        );
     }
 }
