@@ -3,6 +3,7 @@ mod agent;
 mod canvas;
 mod codebase_index;
 mod companion;
+mod context_gc;
 mod context_pack;
 mod dev_server;
 mod editors;
@@ -11,16 +12,20 @@ mod git;
 mod graph;
 mod git_watch;
 mod lsp;
+mod mcp_proxy;
 mod menu;
 mod missions;
 mod model;
 mod motion;
 mod notify;
 mod pasteboard;
+mod pipeline;
 mod pstack;
 mod remote;
 mod revisit;
 mod settings;
+mod shadow_verifier;
+mod spill_firewall;
 mod stats;
 mod store;
 mod theme;
@@ -148,6 +153,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(worktree_tool::FLAG) {
         worktree_tool::serve(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some(mcp_proxy::FLAG) {
+        mcp_proxy::serve(&args[1..]);
         return;
     }
     Application::new()
