@@ -1914,6 +1914,53 @@ impl Workspace {
         }
         let folders = self.folders_section(cx);
         let codebase_index = self.codebase_index_row(cx);
+        let dead_ctx = crate::context_gc::analyze_dead_context(thread);
+        let dead_ctx_row = row()
+            .px_3()
+            .py(px(6.))
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .child("Dead Context"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.muted))
+                            .child(format!(
+                                "~{} dead · {}% · {} superseded reads · {} stale outputs",
+                                dead_ctx.dead_tokens,
+                                dead_ctx.dead_pct,
+                                dead_ctx.superseded_reads,
+                                dead_ctx.stale_tool_outputs
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("purge-dead-context")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(colors.corner(5.)))
+                    .bg(rgb(colors.hover))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text))
+                    .hover(|s| s.bg(rgb(colors.selected)))
+                    .on_click(cx.listener(|s, _, _, cx| s.purge_dead_context(cx)))
+                    .child("Purge"),
+            );
         col()
             .pb_3()
             .children(folders)
@@ -1921,6 +1968,9 @@ impl Workspace {
                 s.child(col().px_3().pt_3().pb_2().child(meter))
             })
             .when(has_breakdown, |s| s.child(breakdown_strip))
+            .when(dead_ctx.dead_tokens > 0 && !thread.state.busy(), |s| {
+                s.child(dead_ctx_row)
+            })
             .children(codebase_index)
             .when(!thread.plan.is_empty(), |s| {
                 let total = thread.plan.len();

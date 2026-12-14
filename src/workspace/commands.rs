@@ -4,7 +4,7 @@ use gpui_component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, M
 use std::sync::OnceLock;
 
 static PROTOTYPE_COMMAND: OnceLock<(String, String)> = OnceLock::new();
-static FLOW_COMMANDS: OnceLock<[(String, String); 2]> = OnceLock::new();
+static FLOW_COMMANDS: OnceLock<[(String, String); 5]> = OnceLock::new();
 
 fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
     if super::composer_keys::is_shell_input(text) {
@@ -64,12 +64,31 @@ impl Workspace {
                     "feature-this".into(),
                     "Stage, commit, branch from main, push, and raise a PR".into(),
                 ),
+                (
+                    "purge".into(),
+                    "Purge dead context into a clean session".into(),
+                ),
+                (
+                    "scout".into(),
+                    "Run a read-only Scout pass then hand off to Surgeon".into(),
+                ),
+                (
+                    "race".into(),
+                    "Race two candidate implementations in isolated git worktrees".into(),
+                ),
             ]
         });
         self.current_thread()
             .into_iter()
             .flat_map(|t| &t.commands)
-            .filter(|(name, _)| name != crate::canvas::COMMAND && name != "ft" && name != "feature-this")
+            .filter(|(name, _)| {
+                name != crate::canvas::COMMAND
+                    && name != "ft"
+                    && name != "feature-this"
+                    && name != "purge"
+                    && name != "scout"
+                    && name != "race"
+            })
             .chain(std::iter::once(prototype))
             .chain(flows.iter())
             .filter(|(name, _)| name.to_lowercase().starts_with(&prefix))

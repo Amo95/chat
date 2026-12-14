@@ -1746,6 +1746,70 @@ impl Workspace {
     /// Minimal inline execution status strip docked flush above the composer divider,
     /// replacing the heavy floating "Working / esc to interrupt" card. Keeps
     /// `chat-plan-toggle` compact and functional whenever a plan checklist exists.
+    fn shadow_verify_bar(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
+        if thread.state.busy() {
+            return None;
+        }
+        let res = self.shadow_results.get(&thread.id)?;
+        let bar = match &res.status {
+            crate::shadow_verifier::ShadowVerifyStatus::Passed => row()
+                .id(("shadow-verify-passed", thread.id))
+                .h(px(24.))
+                .px(px(10.))
+                .gap(px(6.))
+                .rounded_full()
+                .bg(rgb(colors.green_tint))
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.green))
+                .child("Verified ✓")
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .text_color(rgb(colors.muted))
+                        .child(format!("{} · {}ms", res.check_name, res.duration_ms)),
+                )
+                .into_any_element(),
+            crate::shadow_verifier::ShadowVerifyStatus::Failed {
+                error_count,
+                repair_prompt,
+                ..
+            } => {
+                let repair = repair_prompt.clone();
+                row()
+                    .id(("shadow-verify-failed", thread.id))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(rgb(colors.red_tint))
+                    .border_1()
+                    .border_color(rgb(colors.red))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.red))
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.apply_shadow_fix(repair.clone(), window, cx);
+                    }))
+                    .child(format!(
+                        "Shadow check ({}): {} errors · Auto-Fix",
+                        res.check_name, error_count
+                    ))
+                    .into_any_element()
+            }
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .px_5()
+                .pb(px(4.))
+                .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(row().child(bar))),
+        )
+    }
+
     fn chat_plan_card(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
         use crate::agent::Step;
         let busy = thread.state.busy();
@@ -2369,6 +2433,7 @@ impl Workspace {
                 )
             }))
             .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
+            .when_some(self.shadow_verify_bar(colors, thread, cx), |c, bar| c.child(bar))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
             .when(self.shooting_stars_on(), |c| {
                 c.child(super::stars::ShootingStarsField::new(colors))

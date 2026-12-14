@@ -155,8 +155,25 @@ actions!(
         OpenDevServers,
         StartAllDevServers,
         StopAllDevServers,
+        PurgeDeadContext,
+        RunShadowVerifier,
+        RunScoutToSurgeon,
+        StartWorktreeRace,
     ]
 );
+
+struct WorktreeRaceState {
+    project: usize,
+    origin_thread_id: usize,
+    root: PathBuf,
+    goal: String,
+    thread_a_id: usize,
+    thread_b_id: usize,
+    wt_a: PathBuf,
+    wt_b: PathBuf,
+    done_a: bool,
+    done_b: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TabKind {
@@ -741,6 +758,16 @@ pub struct Workspace {
     focus_draft: bool,
     /// Seed text queued for a freshly auto-handed-off thread's composer.
     pending_handoff_seed: Option<(usize, String)>,
+    /// Zero-token shadow verifier results keyed by `thread.id`.
+    shadow_results: HashMap<usize, crate::shadow_verifier::ShadowVerifyResult>,
+    /// Monotonic generation per `thread.id` to discard stale shadow verifier results.
+    shadow_gen: HashMap<usize, u64>,
+    /// Pre-flight context computed on submit when opening a fresh session.
+    pending_surgical_preflight: HashMap<usize, String>,
+    /// Active Scout-to-Surgeon pipeline keyed by `thread_id` -> `original_goal`.
+    pending_surgeon: HashMap<usize, String>,
+    /// Active Worktree A/B Race state.
+    pending_race: Option<WorktreeRaceState>,
     /// A project's commit message and thread search, kept while it isn't showing.
     project_inputs: HashMap<usize, (String, String)>,
     restore_project_inputs: bool,
@@ -1154,6 +1181,11 @@ impl Workspace {
             restore_draft: false,
             focus_draft: false,
             pending_handoff_seed: None,
+            shadow_results: HashMap::new(),
+            shadow_gen: HashMap::new(),
+            pending_surgical_preflight: HashMap::new(),
+            pending_surgeon: HashMap::new(),
+            pending_race: None,
             project_inputs: HashMap::new(),
             restore_project_inputs: false,
             mention_index: None,
@@ -1204,6 +1236,7 @@ impl Workspace {
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, _| {
             s.kill_all_running_shells();
+            s.dev_servers.stop_all();
             s.save_now();
             s.lsp_shutdown();
             async {}
@@ -2260,6 +2293,24 @@ impl Workspace {
         self.pending_checkpoints.remove(&id);
         self.deferred_checkpoints.retain(|d| d.thread_id != id);
         self.turn_checkpoints.retain(|(tid, _), _| *tid != id);
+        self.shadow_results.remove(&id);
+        self.shadow_gen.remove(&id);
+        self.pending_surgical_preflight.remove(&id);
+        self.pending_surgeon.remove(&id);
+        let race_finished = if let Some(race) = self.pending_race.as_mut() {
+            if race.thread_a_id == id {
+                race.done_a = true;
+            }
+            if race.thread_b_id == id {
+                race.done_b = true;
+            }
+            race.done_a && race.done_b
+        } else {
+            false
+        };
+        if race_finished && let Some(race) = self.pending_race.take() {
+            self.finish_worktree_race(race, cx);
+        }
         if self.queue_edit.as_ref().is_some_and(|(thread, _, _)| *thread == id) {
             self.queue_edit = None;
         }
@@ -2890,25 +2941,43 @@ impl Workspace {
 
     /// Start the thread's agent and fold its events into the thread as they arrive.
     fn connect(&mut self, project: usize, thread: usize, cx: &mut Context<Self>) {
-        let cwd = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
+        let base_cwd = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
         let extra = self.projects[project].folders.clone();
         let roots = self.projects[project].roots();
         let project_path = self.projects[project].path.as_deref();
+        let mut disabled_mcp_servers: Vec<String> = Vec::new();
+        if let Some(p) = project_path {
+            let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            for map in [
+                &self.settings.disabled_mcp_servers,
+                &self.settings.project_disabled_mcps,
+            ] {
+                if let Some(list) = map.get(&key).or_else(|| map.get(p)) {
+                    for server_id in list {
+                        if !disabled_mcp_servers.contains(server_id) {
+                            disabled_mcp_servers.push(server_id.clone());
+                        }
+                    }
+                }
+            }
+        }
         let revisit_ui = self.settings.revisit_ui_enabled()
             && self
                 .settings
                 .is_mcp_enabled_for(project_path, crate::revisit::SERVER_NAME);
         let allow_git_push_pr = self.settings.allow_git_push_pr_for_project(project_path);
         let t = &mut self.projects[project].threads[thread];
+        let cwd = t.worktrees.get(&base_cwd).cloned().unwrap_or(base_cwd);
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
         };
         let id = t.id;
+        let active_roots = resolve_active_roots(roots, Some(&t.worktrees));
         self.session_generation = self.session_generation.wrapping_add(1);
         let generation = self.session_generation;
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
-        let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
+        let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &active_roots));
         let (commands, mut events, run) = agent::connect(
             spec,
             cwd,
@@ -2923,6 +2992,9 @@ impl Workspace {
                 allow_git_push_pr,
                 codebase_indexer: self.settings.codebase_indexer_enabled(),
                 disabled_skills: t.disabled_skills.clone(),
+                mcp_proxy: self.settings.mcp_proxy,
+                disabled_mcp_servers,
+                disable_spill_firewall: !self.settings.spill_firewall,
                 ..Default::default()
             },
         );
@@ -3490,9 +3562,17 @@ impl Workspace {
                             return;
                         };
                         let mut changed = false;
+                        let mut verify_files: Option<Vec<PathBuf>> = None;
                         if pre_sha.is_some()
                             && matches!(t.blocks.get(turn_block), Some(Block::User(_)))
                         {
+                            let total_edits: u64 = files.iter().map(|f| f.adds + f.dels).sum();
+                            if s.settings.shadow_verifier
+                                && total_edits > 0
+                                && t.state == ThreadState::Done
+                            {
+                                verify_files = Some(files.iter().map(|f| f.path.clone()).collect());
+                            }
                             let summary = crate::model::TurnDiffSummary {
                                 turn_block,
                                 pre_tree: pre_sha,
@@ -3521,6 +3601,9 @@ impl Workspace {
                             s.save_soon(cx);
                             cx.notify();
                         }
+                        if let Some(touched) = verify_files {
+                            s.run_shadow_verifier_for_thread(id, touched, cx);
+                        }
                     });
                 })
                 .detach();
@@ -3541,6 +3624,13 @@ impl Workspace {
             let name = self.settings.agents.get(thread.agent).map_or("the agent", |a| a.name.as_str());
             problem.push_str(&format!("\nCheck that {name} is installed and signed in, then send your message again."));
         }
+        if ended {
+            let succeeded = thread.state == ThreadState::Done;
+            self.handle_pipeline_turn_done(id, succeeded, cx);
+        }
+        let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
+            return;
+        };
         if thread.switch_due()
             && let Some((project, index)) = self.projects.iter().enumerate().find_map(|(p, project)| {
                 project.threads.iter().position(|t| t.id == id).map(|i| (p, i))
@@ -4534,6 +4624,9 @@ impl Workspace {
             return;
         }
         let thread_id = t.id;
+        self.shadow_results.remove(&thread_id);
+        let gen_entry = self.shadow_gen.entry(thread_id).or_insert(0);
+        *gen_entry = gen_entry.wrapping_add(1);
         let pre_sha = self
             .turn_checkpoints
             .get(&(thread_id, turn_block))
@@ -4912,6 +5005,34 @@ impl Workspace {
             self.composer.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
+        let trimmed_cmd = text.trim();
+        if !steer_now && trimmed_cmd == "/purge" {
+            self.clear_composer_after_command(window, cx);
+            self.purge_dead_context(cx);
+            return;
+        }
+        if !steer_now
+            && let Some(goal) = trimmed_cmd
+                .strip_prefix("/scout ")
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+        {
+            let goal = goal.to_string();
+            self.clear_composer_after_command(window, cx);
+            self.start_scout_to_surgeon(goal, cx);
+            return;
+        }
+        if !steer_now
+            && let Some(goal) = trimmed_cmd
+                .strip_prefix("/race ")
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+        {
+            let goal = goal.to_string();
+            self.clear_composer_after_command(window, cx);
+            self.start_worktree_race(goal, cx);
+            return;
+        }
         let text = crate::canvas::expand_command(&text).unwrap_or(text);
         let token_cap = self.settings.effective_auto_handoff_tokens();
         let handoff = (!steer_now && self.settings.auto_handoff_enabled())
@@ -4959,6 +5080,43 @@ impl Workspace {
                 (project, index, text)
             };
         let thread = &self.projects[project].threads[index];
+        let preflight_block = if !cfg!(test) && !steer_now && self.settings.surgical_preflight {
+            let roots = self.projects[project].roots();
+            resolve_active_roots(roots, Some(&thread.worktrees))
+                .into_iter()
+                .next()
+                .and_then(|root| {
+                    let lsp_diags = self.servers.error_diagnostics_for_root(&root);
+                    let dev_crash = self
+                        .dev_servers
+                        .live_crashes
+                        .get(&root)
+                        .map(|c| c.trace_excerpt.as_str());
+                    crate::context_pack::surgical_preflight(
+                        &root,
+                        &text,
+                        &lsp_diags,
+                        dev_crash,
+                    )
+                })
+        } else {
+            None
+        };
+        let (thread_id, session_open) = (thread.id, thread.session.is_some());
+        self.shadow_results.remove(&thread_id);
+        let gen_entry = self.shadow_gen.entry(thread_id).or_insert(0);
+        *gen_entry = gen_entry.wrapping_add(1);
+        let text = if let Some(preflight) = preflight_block {
+            if session_open {
+                format!("{preflight}\n\n{text}")
+            } else {
+                self.pending_surgical_preflight.insert(thread_id, preflight);
+                text
+            }
+        } else {
+            text
+        };
+        let thread = &self.projects[project].threads[index];
         if thread.blocks.is_empty() && thread.problem.is_none() {
             let from = self.anchors.borrow().get("composer-box").copied();
             self.composer_motion.capture(from);
@@ -4966,6 +5124,11 @@ impl Workspace {
         if thread.session.is_none() {
             self.connect(project, index, cx);
         }
+        let text = if let Some(preflight) = self.pending_surgical_preflight.remove(&thread_id) {
+            format!("{preflight}\n\n{text}")
+        } else {
+            text
+        };
         let thread = &mut self.projects[project].threads[index];
         if !steer_now && !thread.blocks.iter().any(|b| matches!(b, Block::User(_))) {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
@@ -5037,6 +5200,577 @@ impl Workspace {
         self.transcript.scroll_to_bottom();
         self.save_soon(cx);
         cx.notify();
+    }
+
+    fn clear_composer_after_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        prune_file_mentions(&mut self.file_mentions.borrow_mut());
+        self.composer_images.clear();
+        cx.notify();
+    }
+
+    pub(super) fn run_shadow_verifier(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread() else {
+            return;
+        };
+        let thread_id = thread.id;
+        let touched = thread
+            .turn_diffs
+            .last()
+            .map(|d| d.files.iter().map(|f| f.path.clone()).collect())
+            .unwrap_or_default();
+        self.run_shadow_verifier_for_thread(thread_id, touched, cx);
+    }
+
+    fn run_shadow_verifier_for_thread(
+        &mut self,
+        thread_id: usize,
+        touched_files: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self
+            .projects
+            .iter()
+            .find_map(|p| {
+                p.threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| resolve_active_roots(p.roots(), Some(&t.worktrees)).into_iter().next())
+            })
+        else {
+            return;
+        };
+        let lsp_errors = self.servers.error_lines_for_root(&root);
+        let dev_crash = self
+            .dev_servers
+            .live_crashes
+            .get(&root)
+            .map(|c| c.trace_excerpt.clone());
+        let generation = {
+            let entry = self.shadow_gen.entry(thread_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::shadow_verifier::verify_project_sync(
+                        &root,
+                        &touched_files,
+                        &lsp_errors,
+                        dev_crash.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.shadow_gen.get(&thread_id).copied() == Some(generation) {
+                    s.shadow_results.insert(thread_id, result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_shadow_fix(
+        &mut self,
+        repair_prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if repair_prompt.trim().is_empty() {
+            return;
+        }
+        let (project, index) = (self.project, self.thread);
+        let Some(thread_id) = self
+            .projects
+            .get(project)
+            .and_then(|p| p.threads.get(index))
+            .map(|t| t.id)
+        else {
+            return;
+        };
+        self.shadow_results.remove(&thread_id);
+        let gen_entry = self.shadow_gen.entry(thread_id).or_insert(0);
+        *gen_entry = gen_entry.wrapping_add(1);
+        self.send_prompt_on_thread(project, index, "Auto-Fix".to_string(), repair_prompt, cx);
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub(super) fn purge_dead_context(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread() else {
+            return;
+        };
+        if thread.state.busy() {
+            if let Some(t) = self.current_thread_mut() {
+                t.blocks.push(Block::Notice(
+                    "Wait for the current turn to finish before running /purge.".to_string(),
+                ));
+                t.invalidate_transcript();
+            }
+            cx.notify();
+            return;
+        }
+        let project = self.project;
+        let root = resolve_active_roots(self.current_project().roots(), Some(&thread.worktrees))
+            .into_iter()
+            .next();
+        let lsp_errors = root
+            .as_deref()
+            .map(|r| self.servers.error_lines_for_root(r))
+            .unwrap_or_default();
+        let thread_id = thread.id;
+        let agent = thread.agent;
+        let last_user = thread.blocks.iter().rev().find_map(|b| match b {
+            Block::User(msg) if !msg.text.trim().is_empty() => Some(msg.clone()),
+            _ => None,
+        });
+        let last_reply = thread.blocks.iter().rev().find_map(|b| match b {
+            Block::Text(text) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        });
+        let plan = thread.plan.clone();
+        let disabled_skills = thread.disabled_skills.clone();
+        let picks = thread.current_picks();
+        cx.spawn(async move |this, cx| {
+            let brief = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut snapshot = Thread::new(thread_id, agent);
+                    if let Some(msg) = last_user {
+                        snapshot.blocks.push(Block::User(msg));
+                    }
+                    if let Some(reply) = last_reply {
+                        snapshot.blocks.push(Block::Text(reply));
+                    }
+                    snapshot.plan = plan;
+                    crate::context_gc::build_clean_handoff_brief(
+                        &snapshot,
+                        root.as_deref(),
+                        &lsp_errors,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.projects.get(project).is_none() {
+                    return;
+                }
+                let fresh_index = s.prepare_fresh_thread(
+                    project,
+                    agent,
+                    disabled_skills,
+                    Some(picks),
+                    true,
+                    cx,
+                );
+                s.select_thread(fresh_index, cx);
+                if let Some(fresh) = s
+                    .projects
+                    .get_mut(project)
+                    .and_then(|p| p.threads.get_mut(fresh_index))
+                {
+                    fresh
+                        .blocks
+                        .push(Block::Notice("Purged dead context into a clean session".to_string()));
+                    if !brief.trim().is_empty() {
+                        fresh.pending_fork_context = Some(brief);
+                    }
+                    fresh.invalidate_transcript();
+                }
+                s.save_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn send_prompt_on_thread(
+        &mut self,
+        project: usize,
+        index: usize,
+        shown: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self
+            .projects
+            .get(project)
+            .and_then(|p| p.threads.get(index))
+        else {
+            return;
+        };
+        let thread_id = thread.id;
+        self.shadow_results.remove(&thread_id);
+        let gen_entry = self.shadow_gen.entry(thread_id).or_insert(0);
+        *gen_entry = gen_entry.wrapping_add(1);
+        if thread.session.is_none() {
+            self.connect(project, index, cx);
+        }
+        let text = if let Some(preflight) = self.pending_surgical_preflight.remove(&thread_id) {
+            format!("{preflight}\n\n{text}")
+        } else {
+            text
+        };
+        let Some(thread) = self
+            .projects
+            .get_mut(project)
+            .and_then(|p| p.threads.get_mut(index))
+        else {
+            return;
+        };
+        if !thread.blocks.iter().any(|b| matches!(b, Block::User(_))) {
+            thread.title = shown.lines().next().unwrap_or_default().to_string().into();
+        }
+        let should_checkpoint_before_prompt = !thread.state.busy();
+        let root_for_checkpoint = if should_checkpoint_before_prompt {
+            let roots = self.projects[project].roots();
+            resolve_active_roots(roots, Some(&self.projects[project].threads[index].worktrees))
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        if let Some(root) = root_for_checkpoint {
+            self.next_checkpoint_generation = self.next_checkpoint_generation.wrapping_add(1);
+            let generation = self.next_checkpoint_generation;
+            self.pending_checkpoints.insert(
+                thread_id,
+                PendingCheckpoint {
+                    generation,
+                    shown: shown.clone().into(),
+                },
+            );
+            let thread = &mut self.projects[project].threads[index];
+            thread.state = ThreadState::Running;
+            thread.problem = None;
+            thread.invalidate_transcript();
+            let restore_busy = self
+                .reverting_restores
+                .values()
+                .any(|r| r == &root || same_folder(r, &root));
+            if restore_busy {
+                self.deferred_checkpoints.push(DeferredCheckpoint {
+                    thread_id,
+                    generation,
+                    root,
+                    shown,
+                    text,
+                });
+            } else {
+                self.spawn_pre_turn_checkpoint(thread_id, generation, root, shown, text, cx);
+            }
+        } else {
+            let thread = &mut self.projects[project].threads[index];
+            let final_text = Self::attach_pending_thread_context(thread, text);
+            thread.submit(shown, final_text, false);
+        }
+        self.active = 0;
+        self.follow = true;
+        self.transcript.scroll_to_bottom();
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    fn start_scout_to_surgeon(&mut self, goal: String, cx: &mut Context<Self>) {
+        let (project, index) = (self.project, self.thread);
+        let Some(thread) = self.current_thread() else {
+            return;
+        };
+        if thread.state.busy() {
+            if let Some(t) = self.current_thread_mut() {
+                t.blocks.push(Block::Notice(
+                    "Wait for the current turn to finish before running /scout.".to_string(),
+                ));
+                t.invalidate_transcript();
+            }
+            cx.notify();
+            return;
+        }
+        let thread_id = thread.id;
+        let root = resolve_active_roots(self.current_project().roots(), Some(&thread.worktrees))
+            .into_iter()
+            .next();
+        let scout_prompt = crate::pipeline::build_scout_prompt(&goal, root.as_deref());
+        self.pending_surgeon.insert(thread_id, goal.clone());
+        self.send_prompt_on_thread(project, index, format!("Scout: {goal}"), scout_prompt, cx);
+    }
+
+    fn start_worktree_race(&mut self, goal: String, cx: &mut Context<Self>) {
+        let project = self.project;
+        let Some(origin) = self.current_thread() else {
+            return;
+        };
+        if origin.state.busy() {
+            if let Some(t) = self.current_thread_mut() {
+                t.blocks.push(Block::Notice(
+                    "Wait for the current turn to finish before running /race.".to_string(),
+                ));
+                t.invalidate_transcript();
+            }
+            cx.notify();
+            return;
+        }
+        let origin_thread_id = origin.id;
+        let agent = origin.agent;
+        let disabled_skills = origin.disabled_skills.clone();
+        let picks = origin.current_picks();
+        let Some(root) = resolve_active_roots(self.current_project().roots(), Some(&origin.worktrees))
+            .into_iter()
+            .next()
+        else {
+            if let Some(t) = self.current_thread_mut() {
+                t.blocks.push(Block::Notice(
+                    "Worktree race requires a project repository folder.".to_string(),
+                ));
+                t.invalidate_transcript();
+            }
+            cx.notify();
+            return;
+        };
+
+        let race_id = format!("race-{}-{}", crate::model::now_ms(), self.next_thread + 1);
+        cx.spawn(async move |this, cx| {
+            let root_for_bg = root.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::pipeline::create_race_worktrees(&root_for_bg, &race_id) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.projects.get(project).is_none() {
+                    return;
+                }
+                let (wt_a, wt_b) = match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if let Some(t) = s
+                            .projects
+                            .get_mut(project)
+                            .and_then(|p| p.threads.iter_mut().find(|t| t.id == origin_thread_id))
+                        {
+                            t.blocks.push(Block::Notice(format!("Worktree race failed: {err}")));
+                            t.invalidate_transcript();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+
+                let idx_a = s.prepare_fresh_thread(
+                    project,
+                    agent,
+                    disabled_skills.clone(),
+                    Some(picks.clone()),
+                    false,
+                    cx,
+                );
+                s.projects[project].threads[idx_a]
+                    .worktrees
+                    .insert(root.clone(), wt_a.clone());
+                let thread_a_id = s.projects[project].threads[idx_a].id;
+
+                let idx_b = s.prepare_fresh_thread(
+                    project,
+                    agent,
+                    disabled_skills,
+                    Some(picks),
+                    false,
+                    cx,
+                );
+                s.projects[project].threads[idx_b]
+                    .worktrees
+                    .insert(root.clone(), wt_b.clone());
+                let thread_b_id = s.projects[project].threads[idx_b].id;
+
+                if let Some(origin_mut) = s
+                    .projects
+                    .get_mut(project)
+                    .and_then(|p| p.threads.iter_mut().find(|t| t.id == origin_thread_id))
+                {
+                    origin_mut.blocks.push(Block::Notice(format!(
+                        "Started Worktree A/B Race for: {goal}"
+                    )));
+                    origin_mut.invalidate_transcript();
+                }
+
+                s.pending_race = Some(WorktreeRaceState {
+                    project,
+                    origin_thread_id,
+                    root,
+                    goal: goal.clone(),
+                    thread_a_id,
+                    thread_b_id,
+                    wt_a,
+                    wt_b,
+                    done_a: false,
+                    done_b: false,
+                });
+
+                let pos_a = s.projects[project]
+                    .threads
+                    .iter()
+                    .position(|t| t.id == thread_a_id);
+                let pos_b = s.projects[project]
+                    .threads
+                    .iter()
+                    .position(|t| t.id == thread_b_id);
+                if let Some(i) = pos_a {
+                    s.send_prompt_on_thread(project, i, format!("Race A: {goal}"), goal.clone(), cx);
+                }
+                if let Some(i) = pos_b {
+                    s.send_prompt_on_thread(project, i, format!("Race B: {goal}"), goal, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_pipeline_turn_done(&mut self, thread_id: usize, succeeded: bool, cx: &mut Context<Self>) {
+        if let Some(original_goal) = self.pending_surgeon.remove(&thread_id)
+            && succeeded
+        {
+            let loc = self.projects.iter().enumerate().find_map(|(p_idx, p)| {
+                p.threads.iter().enumerate().find_map(|(t_idx, t)| {
+                    if t.id == thread_id {
+                        let reply = t
+                            .blocks
+                            .iter()
+                            .rev()
+                            .find_map(|b| match b {
+                                Block::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        Some((p_idx, t_idx, reply))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((p_idx, t_idx, scout_reply)) = loc
+                && !scout_reply.trim().is_empty()
+            {
+                let surgeon_prompt =
+                    crate::pipeline::build_surgeon_prompt(&original_goal, &scout_reply);
+                self.send_prompt_on_thread(
+                    p_idx,
+                    t_idx,
+                    format!("Surgeon: {original_goal}"),
+                    surgeon_prompt,
+                    cx,
+                );
+            }
+        }
+
+        let race_ready = if let Some(race) = self.pending_race.as_mut() {
+            if race.thread_a_id == thread_id {
+                race.done_a = true;
+            }
+            if race.thread_b_id == thread_id {
+                race.done_b = true;
+            }
+            race.done_a && race.done_b
+        } else {
+            false
+        };
+        if race_ready && let Some(race) = self.pending_race.take() {
+            self.finish_worktree_race(race, cx);
+        }
+    }
+
+    fn finish_worktree_race(&mut self, race: WorktreeRaceState, cx: &mut Context<Self>) {
+        fn count_diff_lines(wt: &Path) -> usize {
+            let tracked: usize = std::process::Command::new("git")
+                .args(["diff", "--numstat", "HEAD"])
+                .current_dir(wt)
+                .output()
+                .ok()
+                .map(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .filter_map(|line| {
+                            let mut parts = line.split_whitespace();
+                            let adds = parts.next()?.parse::<usize>().ok()?;
+                            let dels = parts.next()?.parse::<usize>().ok()?;
+                            Some(adds + dels)
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            let untracked: usize = std::process::Command::new("git")
+                .args(["ls-files", "--others", "--exclude-standard"])
+                .current_dir(wt)
+                .output()
+                .ok()
+                .map(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .filter(|rel| !rel.is_empty())
+                        .map(|rel| {
+                            std::fs::read_to_string(wt.join(rel))
+                                .map(|s| s.lines().count().max(1))
+                                .unwrap_or(1)
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            tracked + untracked
+        }
+
+        cx.spawn(async move |this, cx| {
+            let notice = cx
+                .background_executor()
+                .spawn(async move {
+                    let verify_a =
+                        crate::shadow_verifier::verify_project_sync(&race.wt_a, &[], &[], None);
+                    let verify_b =
+                        crate::shadow_verifier::verify_project_sync(&race.wt_b, &[], &[], None);
+                    let diff_a = count_diff_lines(&race.wt_a);
+                    let diff_b = count_diff_lines(&race.wt_b);
+                    let score_a = crate::pipeline::score_race_candidate(
+                        "A",
+                        race.wt_a.clone(),
+                        &verify_a,
+                        diff_a,
+                    );
+                    let score_b = crate::pipeline::score_race_candidate(
+                        "B",
+                        race.wt_b.clone(),
+                        &verify_b,
+                        diff_b,
+                    );
+                    let winner = crate::pipeline::pick_race_winner(&score_a, &score_b);
+                    let notice = format!(
+                        "Worktree Race finished for \"{}\": Winner is Candidate {} (passed: {}, errors: {}, diff lines: {}) at {}",
+                        race.goal,
+                        winner.label,
+                        winner.passed,
+                        winner.error_count,
+                        winner.diff_lines,
+                        winner.worktree.display()
+                    );
+                    crate::pipeline::cleanup_race_worktrees(&race.root, &race.wt_a, &race.wt_b);
+                    notice
+                })
+                .await;
+
+            let _ = this.update(cx, |s, cx| {
+                if let Some(t) = s
+                    .projects
+                    .get_mut(race.project)
+                    .and_then(|p| p.threads.iter_mut().find(|t| t.id == race.origin_thread_id))
+                {
+                    t.blocks.push(Block::Notice(notice));
+                    t.invalidate_transcript();
+                    s.save_soon(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ── Tabs and panels ─────────────────────────────────────────────────────
@@ -6529,6 +7263,22 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &OpenDevServers, _, cx| s.open_dev_servers(cx)))
             .on_action(cx.listener(|s, _: &StartAllDevServers, _, cx| s.start_all_dev_roots(cx)))
             .on_action(cx.listener(|s, _: &StopAllDevServers, _, cx| s.stop_all_dev_roots(cx)))
+            .on_action(cx.listener(|s, _: &PurgeDeadContext, _, cx| s.purge_dead_context(cx)))
+            .on_action(cx.listener(|s, _: &RunShadowVerifier, _, cx| s.run_shadow_verifier(cx)))
+            .on_action(cx.listener(|s, _: &RunScoutToSurgeon, window, cx| {
+                let goal = s.composer.read(cx).value().trim().to_string();
+                if !goal.is_empty() {
+                    s.clear_composer_after_command(window, cx);
+                    s.start_scout_to_surgeon(goal, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &StartWorktreeRace, window, cx| {
+                let goal = s.composer.read(cx).value().trim().to_string();
+                if !goal.is_empty() {
+                    s.clear_composer_after_command(window, cx);
+                    s.start_worktree_race(goal, cx);
+                }
+            }))
             // Letting go of ⌘ takes the link away from the word under the pointer.
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
             // Escape interrupts the agent, as the transcript says it will.

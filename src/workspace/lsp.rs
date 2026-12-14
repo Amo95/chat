@@ -141,6 +141,41 @@ impl Servers {
         }
         lines.join("\n")
     }
+
+    pub(super) fn error_diagnostics_for_root(&self, root: &Path) -> Vec<(PathBuf, Vec<String>)> {
+        let mut by_path: std::collections::BTreeMap<PathBuf, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for server in self.all.values() {
+            for (uri, diags) in server.diagnostics() {
+                let Some(path) = lsp::path(uri) else { continue };
+                if !path.starts_with(root) {
+                    continue;
+                }
+                for diag in diags {
+                    if diag.severity == Some(lsp_types::DiagnosticSeverity::ERROR) {
+                        let line = diag.range.start.line + 1;
+                        let msg = diag.message.split_whitespace().collect::<Vec<_>>().join(" ");
+                        by_path
+                            .entry(path.clone())
+                            .or_default()
+                            .push(format!("L{line}: {msg}"));
+                    }
+                }
+            }
+        }
+        by_path.into_iter().collect()
+    }
+
+    pub(super) fn error_lines_for_root(&self, root: &Path) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (path, msgs) in self.error_diagnostics_for_root(root) {
+            let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+            for msg in msgs {
+                lines.push(format!("{rel}:{msg}"));
+            }
+        }
+        lines
+    }
 }
 
 /// A word drawn as a link to its definition.

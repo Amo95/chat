@@ -211,6 +211,22 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             Box::new(AddProject),
         ),
         ("Show Context", Glyph::Gauge.into(), Box::new(ShowContext)),
+        ("Purge Dead Context", Glyph::Gauge.into(), Box::new(PurgeDeadContext)),
+        (
+            "Run Shadow Verifier",
+            IconName::CircleCheck.into(),
+            Box::new(RunShadowVerifier),
+        ),
+        (
+            "Scout-to-Surgeon (from composer)",
+            Glyph::Zap.into(),
+            Box::new(RunScoutToSurgeon),
+        ),
+        (
+            "Worktree A/B Race (from composer)",
+            Glyph::Graph.into(),
+            Box::new(StartWorktreeRace),
+        ),
         (
             "Show Changes",
             Glyph::FileDiff.into(),

@@ -621,6 +621,61 @@ impl Workspace {
             .when_some(self.mission_button(cx), |s, button| s.child(button))
             .when_some(self.servers_button(cx), |s, button| s.child(button))
             .child(self.dev_servers_button(cx))
+            .when_some(self.active_live_crash(), |s, crash| {
+                let tooltip_summary = crash.summary.clone();
+                let dismiss_root = crash.root.clone();
+                s.child(
+                    row()
+                        .gap(px(2.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            row()
+                                .id("fix-live-crash")
+                                .h(px(22.))
+                                .px(px(8.))
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(colors.corner(6.)))
+                                .bg(rgb(colors.red_tint))
+                                .border_1()
+                                .border_color(rgb(colors.red))
+                                .text_color(rgb(colors.red))
+                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                                .child(icon(IconName::TriangleAlert).size(px(12.)).text_color(rgb(colors.red)))
+                                .child("Fix Live Crash")
+                                .tooltip(move |w, cx| Tooltip::new(tooltip_summary.clone()).build(w, cx))
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.fix_live_crash(crash.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-live-crash")
+                                .h(px(22.))
+                                .w(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(colors.corner(6.)))
+                                .text_color(rgb(colors.red))
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.red_tint)))
+                                .child("×")
+                                .tooltip(|w, cx| Tooltip::new("Dismiss crash").build(w, cx))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.dev_servers.dismiss_crash(&dismiss_root);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when(diag_errors > 0 || diag_warnings > 0, |s| {
                 s.child(
                     row()
