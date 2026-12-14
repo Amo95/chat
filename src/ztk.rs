@@ -28,8 +28,8 @@ search, test, or build shell commands with `ztk run` (for example `ztk run cargo
 failing assertions so passing test logs don't bloat context. Pass `ztk run --raw ...` when exact \
 unformatted output is needed.";
 
-/// Concise fallback note for Claude sessions when `ztk` is enabled in Chat but
-/// the native PreToolUse hook is not active.
+/// Concise fallback note for Claude and Antigravity (Gemini) sessions when `ztk`
+/// is enabled in Chat but the native hook is not active.
 pub const FALLBACK_GUIDANCE: &str = "Shell output compression (`ztk`) is available. Prefix verbose git, search, \
 listing, test, or build commands with `ztk run` to save context tokens (use `--raw` when exact output is needed). \
 Keep test-runner output compact: for `npm test`, `npx vitest`, `npx playwright`, and `cargo test`, use \

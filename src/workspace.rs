@@ -1,23 +1,35 @@
 //! The window's state: which project and thread are showing, the open tabs and
 //! the panels around them. Views live in the submodules.
+mod activity_cards;
+mod ask;
 mod chat;
 mod commands;
 mod composer_keys;
+mod composer_motion;
+mod composer_view;
+mod context_meter;
 mod dashboard;
+mod dev_servers;
 mod effort;
 mod file_kind;
 mod find;
 mod launcher;
+mod live_activity;
 mod chrome;
+mod sidebar;
+mod title_tabs;
 mod md;
 mod media;
 mod mentions;
 mod missions;
 mod notifications;
 mod panes;
+mod particle_text;
 mod points;
 mod prototype;
+mod quick_composer;
 mod remote;
+mod reveal;
 mod retro_mac;
 mod preferences;
 mod scrollbar;
@@ -25,15 +37,18 @@ use scrollbar::SlimScrollableElement;
 mod search;
 mod select;
 mod self_update;
+mod send_morph;
 mod side;
 mod skill_usage;
 mod snow;
 mod stars;
 mod symbols;
+mod tab_motion;
 mod lsp;
 mod servers;
 mod git_panel;
 mod history;
+mod ink_field;
 mod syntax;
 mod terminal;
 mod transcript;
@@ -89,6 +104,7 @@ actions!(
         ShowFiles,
         ShowBudget,
         ShowSkills,
+        ShowCompanions,
         OpenTerminal,
         ToggleTerminal,
         OpenPreferences,
@@ -114,6 +130,13 @@ actions!(
         FoundUp,
         FoundDown,
         OpenLauncher,
+        OpenQuickComposer,
+        QuickComposerSubmit,
+        QuickComposerSubmitBackground,
+        QuickComposerDismiss,
+        QuickComposerPickerUp,
+        QuickComposerPickerDown,
+        QuickComposerPickerAccept,
         OpenThemePicker,
         CloseLauncher,
         LauncherUp,
@@ -125,6 +148,13 @@ actions!(
         ToggleSplitPane,
         NewTerminalSession,
         NewWorktreeThread,
+        ToggleWorkMode,
+        ToggleMonospaceUi,
+        RevertTurn,
+        ForkTurn,
+        OpenDevServers,
+        StartAllDevServers,
+        StopAllDevServers,
     ]
 );
 
@@ -152,6 +182,8 @@ pub enum TabKind {
     },
     /// A language server's log, by its name and root.
     ServerLog(String, PathBuf),
+    /// A project dev server's log, by its root folder.
+    DevServerLog(PathBuf),
     Prototype(PathBuf),
 }
 
@@ -176,9 +208,17 @@ pub enum Side {
     Files,
     Budget,
     Skills,
+    Companions,
 }
 impl Side {
-    pub const ALL: [Side; 5] = [Side::Context, Side::Changes, Side::Files, Side::Budget, Side::Skills];
+    pub const ALL: [Side; 6] = [
+        Side::Context,
+        Side::Changes,
+        Side::Files,
+        Side::Budget,
+        Side::Skills,
+        Side::Companions,
+    ];
     pub fn title(self) -> &'static str {
         match self {
             Side::Context => "Context",
@@ -186,6 +226,7 @@ impl Side {
             Side::Files => "Files",
             Side::Budget => "Budget",
             Side::Skills => "Skills",
+            Side::Companions => "Repos",
         }
     }
 }
@@ -306,6 +347,25 @@ mod motion_action_tests {
     }
 }
 
+struct RunningShell {
+    thread_id: usize,
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct PendingCheckpoint {
+    generation: u64,
+    shown: SharedString,
+}
+
+struct DeferredCheckpoint {
+    thread_id: usize,
+    generation: u64,
+    root: PathBuf,
+    shown: String,
+    text: String,
+}
+
 pub struct Workspace {
     focus: FocusHandle,
     /// Whether the window has focus: a thread that finishes while it doesn't
@@ -333,6 +393,7 @@ pub struct Workspace {
     /// so a newly active tab scrolls in once without fighting the wheel after.
     tabs_scroll: ScrollHandle,
     tab_in_view: std::cell::Cell<Option<usize>>,
+    tab_motion: RefCell<tab_motion::TabMotion<usize, title_tabs::TabGhost>>,
     side: Side,
     threads_open: bool,
     threads_exiting: bool,
@@ -346,11 +407,11 @@ pub struct Workspace {
     threads_width: Pixels,
     side_width: Pixels,
     /// Projects whose folder rows are expanded to show nested threads in the sidebar.
-    expanded_projects: HashSet<usize>,
+    expanded_projects: HashSet<u64>,
     /// Whether the sidebar's Pinned threads section is expanded.
     pinned_open: bool,
     /// Active thread hygiene filter in the unified sidebar.
-    sidebar_filter: chrome::SidebarThreadFilter,
+    sidebar_filter: sidebar::SidebarThreadFilter,
     /// Whether the sidebar's Projects section is expanded.
     projects_open: bool,
     /// Active open animation for the Projects section.
@@ -362,20 +423,20 @@ pub struct Workspace {
     activity_panel_open: bool,
     /// Scroll handle for the inline Activity list when more than 4 items are shown.
     activity_scroll: ScrollHandle,
-    /// Active open animations per project folder index.
-    folder_motions: HashMap<usize, MotionAction>,
+    /// Active open animations per project ID.
+    folder_motions: HashMap<u64, MotionAction>,
     /// Project folders currently animating shut `(motion, generation)`.
-    closing_projects: HashMap<usize, (MotionAction, u64)>,
+    closing_projects: HashMap<u64, (MotionAction, u64)>,
     folder_exit_generation: u64,
     /// Projects whose nested thread list is expanded past the initial 5-thread cap.
-    expanded_project_threads: HashSet<usize>,
-    /// Active open animations for `Show more` per project index.
-    project_threads_motions: HashMap<usize, MotionAction>,
+    expanded_project_threads: HashSet<u64>,
+    /// Active open animations for `Show more` per project ID.
+    project_threads_motions: HashMap<u64, MotionAction>,
     /// Projects whose extra threads are currently animating shut `(motion, generation)`.
-    closing_project_threads: HashMap<usize, (MotionAction, u64)>,
+    closing_project_threads: HashMap<u64, (MotionAction, u64)>,
     project_threads_exit_generation: u64,
     /// Last painted window bounds of each visible project row or collapsed folder icon.
-    project_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    project_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     /// Project index currently open in the collapsed folder strip flyout, and whether pinned by click.
     rail_flyout: Option<(usize, bool)>,
     /// Whether the pointer is currently inside the collapsed folder flyout card.
@@ -423,6 +484,7 @@ pub struct Workspace {
     views: HashMap<usize, ProjectView>,
     thread_search: Entity<InputState>,
     launcher: launcher::Launcher,
+    quick_composer: quick_composer::QuickComposerController,
     prototypes: prototype::PrototypeState,
     own_repo: Option<PathBuf>,
     update_status: self_update::UpdateStatus,
@@ -449,10 +511,15 @@ pub struct Workspace {
     file_mentions: Rc<RefCell<Vec<FileMention>>>,
     /// Attached images shown as numbered thumbnail tiles above the prompt.
     composer_images: Vec<ImageAttachment>,
+    /// The composer send button's morph between renders.
+    send_morph: RefCell<send_morph::Morph>,
+    /// Composer surface glide from empty-thread slot to bottom dock.
+    composer_motion: composer_motion::ComposerMotion,
     command_index: usize,
     command_scroll: ScrollHandle,
     thread_scroll: ScrollHandle,
     project_scroll: ScrollHandle,
+    rail_project_scroll: ScrollHandle,
     /// The right panel's page (context or files) and the Git changes list.
     side_scroll: ScrollHandle,
     git_changes_scroll: ScrollHandle,
@@ -533,6 +600,8 @@ pub struct Workspace {
     tool_detail_motion: HashMap<(usize, usize), MotionAction>,
     /// Finished turns whose folded activity is shown, by thread and the turn's closing block.
     open_summaries: HashSet<(usize, usize)>,
+    /// Work boards whose columns show every card instead of the first few.
+    open_boards: HashSet<(usize, usize)>,
     /// Settled Ask cards expanded to show the full question & answer, by (thread, ask.id).
     open_asks: HashSet<(usize, u64)>,
     /// Handoff dividers opened to show what was sent, by (thread, block index).
@@ -541,12 +610,32 @@ pub struct Workspace {
     queue_edit: Option<(usize, u64, Entity<InputState>)>,
     /// Pointer-opened activity runs get a one-shot reveal; keyboard disclosure is instant.
     summary_detail_motion: HashMap<(usize, usize), MotionAction>,
+    /// Scroll and edge fades for the live activity group's bounded window.
+    live_activity: live_activity::LiveActivityScroll,
     /// Per-turn git tree checkpoints keyed by `(thread_id, block_idx)`.
     turn_checkpoints: HashMap<(usize, usize), String>,
+    next_shell_id: u64,
+    running_shells: HashMap<u64, RunningShell>,
+    pending_checkpoints: HashMap<usize, PendingCheckpoint>,
+    next_checkpoint_generation: u64,
+    reverting_restores: HashMap<u64, PathBuf>,
+    next_revert_id: u64,
+    deferred_checkpoints: Vec<DeferredCheckpoint>,
     /// Active in-pane find state for `File`, `Diff`, and `GitDiff` tabs.
     pane_find: Option<find::PaneFindState>,
+    dev_servers: crate::dev_server::DevServerManager,
+    dev_detect_cache: RefCell<HashMap<PathBuf, Option<crate::dev_server::ProjectRunConfig>>>,
+    dev_servers_open: bool,
+    dev_poll_running: bool,
+    dev_config_editing: Option<PathBuf>,
+    dev_port_input: Entity<InputState>,
+    dev_cmd_input: Entity<InputState>,
+    dev_log_scroll: HashMap<PathBuf, UniformListScrollHandle>,
     /// Threads with a running agent, least recently shown first.
     live: Vec<usize>,
+    /// Busy live threads whose project folders changed mid-turn and should
+    /// reconnect once their current turn completes.
+    pending_roots_reconnect: HashSet<usize>,
     /// Live in-app notification toast cards for background threads.
     toasts: Vec<notifications::InAppToast>,
     next_toast_seq: u64,
@@ -772,6 +861,12 @@ impl Workspace {
             .detach();
         }
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("none"));
+        let dev_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. npm run dev")
+                .validate(|v, _| !v.contains(['\r', '\n']))
+        });
         cx.subscribe_in(&rename_input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
             if let gpui_component::input::InputEvent::PressEnter { .. } = e {
                 s.finish_rename(true, window, cx);
@@ -821,7 +916,18 @@ impl Workspace {
         })
         .detach();
 
+        let max_shell_id = projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .flat_map(|t| t.blocks.iter())
+            .filter_map(|b| match b {
+                Block::Shell(s) => Some(s.id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         let initial_project = projects.len().min(2) - 1;
+        let initial_project_id = projects[initial_project].id;
         let mut workspace = Self {
             focus: cx.focus_handle(),
             // Open on the first real project when there is one.
@@ -850,9 +956,9 @@ impl Workspace {
             side_motion: None,
             threads_width: px(268.),
             side_width: px(300.),
-            expanded_projects: HashSet::from([initial_project]),
+            expanded_projects: HashSet::from([initial_project_id]),
             pinned_open: false,
-            sidebar_filter: chrome::SidebarThreadFilter::All,
+            sidebar_filter: sidebar::SidebarThreadFilter::All,
             projects_open: true,
             projects_motion: None,
             projects_closing: None,
@@ -892,6 +998,7 @@ impl Workspace {
             thread_search,
             launcher,
             prototypes: prototype::PrototypeState::default(),
+            quick_composer: quick_composer::QuickComposerController::default(),
             own_repo: None,
             update_status: self_update::UpdateStatus::default(),
             building_focus: cx.focus_handle(),
@@ -907,12 +1014,16 @@ impl Workspace {
             composer_visual_x: None,
             file_mentions,
             composer_images: Vec::new(),
+            send_morph: Default::default(),
+            composer_motion: Default::default(),
             command_index: 0,
             tabs_scroll: ScrollHandle::new(),
             tab_in_view: std::cell::Cell::new(None),
+            tab_motion: RefCell::default(),
             command_scroll: ScrollHandle::new(),
             thread_scroll: ScrollHandle::new(),
             project_scroll: ScrollHandle::new(),
+            rail_project_scroll: ScrollHandle::new(),
             side_scroll: ScrollHandle::new(),
             git_changes_scroll: ScrollHandle::new(),
             commands_dismissed: false,
@@ -923,7 +1034,22 @@ impl Workspace {
             #[cfg(test)]
             transcript_probe: Rc::default(),
             turn_checkpoints: HashMap::new(),
+            next_shell_id: max_shell_id.saturating_add(1),
+            running_shells: HashMap::new(),
+            pending_checkpoints: HashMap::new(),
+            next_checkpoint_generation: 0,
+            reverting_restores: HashMap::new(),
+            next_revert_id: 0,
+            deferred_checkpoints: Vec::new(),
             pane_find: None,
+            dev_servers: crate::dev_server::DevServerManager::default(),
+            dev_detect_cache: RefCell::new(HashMap::new()),
+            dev_servers_open: false,
+            dev_poll_running: false,
+            dev_config_editing: None,
+            dev_port_input,
+            dev_cmd_input,
+            dev_log_scroll: HashMap::new(),
             follow: true,
             holding_transcript: None,
             smooth_scroll_generation: 0,
@@ -964,11 +1090,14 @@ impl Workspace {
             open_tools: HashSet::new(),
             tool_detail_motion: HashMap::new(),
             open_summaries: HashSet::new(),
+            open_boards: HashSet::new(),
             open_asks: HashSet::new(),
             open_handoffs: HashSet::new(),
             queue_edit: None,
             summary_detail_motion: HashMap::new(),
+            live_activity: Default::default(),
             live: Vec::new(),
+            pending_roots_reconnect: HashSet::new(),
             saving: false,
             git_snapshots: HashMap::new(),
             git_diffs: HashMap::new(),
@@ -1074,6 +1203,7 @@ impl Workspace {
         workspace.refresh_sidebar_stats(cx);
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, _| {
+            s.kill_all_running_shells();
             s.save_now();
             s.lsp_shutdown();
             async {}
@@ -1085,6 +1215,8 @@ impl Workspace {
             workspace.settings.mono_font_size,
             cx,
         );
+        crate::theme::set_monospace_ui(workspace.settings.monospace_ui, cx);
+        crate::theme::set_glass_pref(workspace.settings.glass != Some(false));
         crate::theme::set_theme(
             workspace.settings.appearance_mode,
             workspace.settings.theme_preset,
@@ -1197,12 +1329,14 @@ impl Workspace {
             self.save_projects_logged();
         }
         self.close_dashboard(cx);
-        let was_open = self.expanded_projects.contains(&index);
-        self.closing_projects.remove(&index);
-        self.expanded_projects.insert(index);
-        if !was_open && !crate::motion::reduced() {
-            let action = self.next_motion_action();
-            self.folder_motions.insert(index, action);
+        if let Some(project_id) = self.projects.get(index).map(|p| p.id) {
+            let was_open = self.expanded_projects.contains(&project_id);
+            self.closing_projects.remove(&project_id);
+            self.expanded_projects.insert(project_id);
+            if !was_open && !crate::motion::reduced() {
+                let action = self.next_motion_action();
+                self.folder_motions.insert(project_id, action);
+            }
         }
         if self.project == index {
             cx.notify();
@@ -1257,6 +1391,7 @@ impl Workspace {
             None => self.select_thread(self.first_listed(), cx),
         }
         self.refresh_git(cx);
+        self.refresh_dev_ports(cx);
     }
     /// Make a composer for a thread that has never been opened. Its metadata
     /// belongs to this entity alone, so chips cannot cross thread boundaries.
@@ -1371,6 +1506,9 @@ impl Workspace {
         {
             return;
         }
+        let Some(project_id) = self.projects.get(project).map(|p| p.id) else {
+            return;
+        };
         let task = cx.spawn({
             let query = query.clone();
             async move |this, cx| {
@@ -1378,7 +1516,7 @@ impl Workspace {
                 // Threads read in are searched as they are, saved or not; the
                 // rest through the database's index.
                 let Ok(Some((mut docs, db, ids))) = this.update(cx, |s, _| {
-                    let p = s.projects.get(project)?;
+                    let p = s.projects.iter().find(|p| p.id == project_id)?;
                     let docs: Vec<search::Doc> = p.threads.iter().filter(|t| !t.unloaded).map(search::doc).collect();
                     let ids: HashMap<i64, usize> = p.threads.iter().filter(|t| t.unloaded).filter_map(|t| Some((t.stored?, t.id))).collect();
                     let db = s.store.as_ref().map(|st| (st.path().to_path_buf(), store::search_key(p)));
@@ -1409,7 +1547,9 @@ impl Workspace {
                 });
                 let hits = hits.await;
                 let _ = this.update(cx, |s, cx| {
-                    s.thread_hits = Some(search::Results { project, query, hits });
+                    if let Some(project) = s.projects.iter().position(|p| p.id == project_id) {
+                        s.thread_hits = Some(search::Results { project, query, hits });
+                    }
                     s.thread_searching = None;
                     cx.notify();
                 });
@@ -1493,8 +1633,11 @@ impl Workspace {
     }
 
     pub(super) fn toggle_all_project_folders(&mut self, cx: &mut Context<Self>) {
-        let visible: Vec<usize> = self.visible_project_indices().collect();
-        let any_expanded = visible.iter().any(|i| self.expanded_projects.contains(i));
+        let visible_ids: Vec<u64> = self
+            .visible_project_indices()
+            .map(|i| self.projects[i].id)
+            .collect();
+        let any_expanded = visible_ids.iter().any(|id| self.expanded_projects.contains(id));
         if any_expanded {
             self.expanded_projects.clear();
             self.closing_projects.clear();
@@ -1502,53 +1645,59 @@ impl Workspace {
             self.projects_closing = None;
             self.projects_open = true;
             self.closing_projects.clear();
-            self.expanded_projects.extend(visible);
+            self.expanded_projects.extend(visible_ids);
         }
         cx.notify();
     }
 
     pub(super) fn toggle_project_folder(&mut self, proj_idx: usize, cx: &mut Context<Self>) {
-        if self.expanded_projects.remove(&proj_idx) {
+        let Some(project_id) = self.projects.get(proj_idx).map(|p| p.id) else {
+            return;
+        };
+        if self.expanded_projects.remove(&project_id) {
             if !crate::motion::reduced() {
                 self.folder_exit_generation = self.folder_exit_generation.wrapping_add(1);
                 let generation = self.folder_exit_generation;
                 let action = self.next_motion_action();
-                self.closing_projects.insert(proj_idx, (action, generation));
+                self.closing_projects.insert(project_id, (action, generation));
                 let weak = cx.weak_entity();
                 let dur = crate::motion::Surface::Accordion.duration(false) + Duration::from_millis(20);
                 cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(dur).await;
                     let _ = weak.update(cx, |s, cx| {
-                        if s.closing_projects.get(&proj_idx).is_some_and(|&(_, g)| g == generation) {
-                            s.closing_projects.remove(&proj_idx);
+                        if s.closing_projects.get(&project_id).is_some_and(|&(_, g)| g == generation) {
+                            s.closing_projects.remove(&project_id);
                             cx.notify();
                         }
                     });
                 })
                 .detach();
             } else {
-                self.closing_projects.remove(&proj_idx);
+                self.closing_projects.remove(&project_id);
             }
         } else {
-            self.closing_projects.remove(&proj_idx);
-            self.expanded_projects.insert(proj_idx);
+            self.closing_projects.remove(&project_id);
+            self.expanded_projects.insert(project_id);
             if !crate::motion::reduced() {
                 let action = self.next_motion_action();
-                self.folder_motions.insert(proj_idx, action);
+                self.folder_motions.insert(project_id, action);
             }
         }
         cx.notify();
     }
 
     pub(super) fn toggle_project_threads(&mut self, proj_idx: usize, cx: &mut Context<Self>) {
-        if self.expanded_project_threads.remove(&proj_idx) {
+        let Some(project_id) = self.projects.get(proj_idx).map(|p| p.id) else {
+            return;
+        };
+        if self.expanded_project_threads.remove(&project_id) {
             if !crate::motion::reduced() {
                 self.project_threads_exit_generation =
                     self.project_threads_exit_generation.wrapping_add(1);
                 let generation = self.project_threads_exit_generation;
                 let action = self.next_motion_action();
                 self.closing_project_threads
-                    .insert(proj_idx, (action, generation));
+                    .insert(project_id, (action, generation));
                 let weak = cx.weak_entity();
                 let dur = crate::motion::Surface::Accordion.duration(false)
                     + Duration::from_millis(20);
@@ -1556,24 +1705,24 @@ impl Workspace {
                     cx.background_executor().timer(dur).await;
                     let _ = weak.update(cx, |s, cx| {
                         if s.closing_project_threads
-                            .get(&proj_idx)
+                            .get(&project_id)
                             .is_some_and(|&(_, g)| g == generation)
                         {
-                            s.closing_project_threads.remove(&proj_idx);
+                            s.closing_project_threads.remove(&project_id);
                             cx.notify();
                         }
                     });
                 })
                 .detach();
             } else {
-                self.closing_project_threads.remove(&proj_idx);
+                self.closing_project_threads.remove(&project_id);
             }
         } else {
-            self.closing_project_threads.remove(&proj_idx);
-            self.expanded_project_threads.insert(proj_idx);
+            self.closing_project_threads.remove(&project_id);
+            self.expanded_project_threads.insert(project_id);
             if !crate::motion::reduced() {
                 let action = self.next_motion_action();
-                self.project_threads_motions.insert(proj_idx, action);
+                self.project_threads_motions.insert(project_id, action);
             }
         }
         cx.notify();
@@ -1608,6 +1757,16 @@ impl Workspace {
         // A saved thread's blocks are read in when it's first shown.
         if let (Some(store), Some(t)) = (&self.store, self.projects[self.project].threads.get_mut(index)) {
             store.load_blocks(t);
+            let max_id = t
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Shell(s) => Some(s.id),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            self.next_shell_id = self.next_shell_id.max(max_id.saturating_add(1));
         }
         {
             let mut selection = self.selection.borrow_mut();
@@ -1648,26 +1807,83 @@ impl Workspace {
         // An untouched thread is reusable only when it was created with the
         // current agent and skill-policy snapshot. A policy change needs a
         // genuinely new thread rather than silently resuming old behavior.
-        if let Some(blank) = self.current_project().threads.iter().position(|thread| {
+        let index = self.prepare_fresh_thread(
+            self.project,
+            self.settings.agent,
+            disabled_skills,
+            None,
+            true,
+            cx,
+        );
+        self.select_thread(index, cx);
+    }
+
+    fn apply_thread_picks(thread: &mut Thread, picks: Vec<(String, String)>) {
+        if thread.settings.is_empty() {
+            thread.picks = picks;
+            return;
+        }
+        for (id, value) in &picks {
+            let Some(setting) = thread.settings.iter_mut().find(|s| s.id == *id) else {
+                continue;
+            };
+            if setting.current != *value && setting.choices.iter().any(|c| c.id == *value) {
+                setting.current = value.clone();
+                thread.send(Command::Set {
+                    setting: id.clone(),
+                    choice: value.clone(),
+                });
+            }
+        }
+        if thread.session.is_none() {
+            thread.picks = picks;
+        }
+    }
+
+    fn prepare_fresh_thread(
+        &mut self,
+        project: usize,
+        agent: usize,
+        disabled_skills: Vec<PathBuf>,
+        picks: Option<Vec<(String, String)>>,
+        was_current: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let reusable = self.projects[project].threads.iter().position(|thread| {
             thread.is_blank()
-                && thread.agent == self.settings.agent
+                && thread.agent == agent
                 && thread.disabled_skills == disabled_skills
                 && self.pending_draft_owner != Some(thread.id)
                 && self
                     .drafts
                     .get(&thread.id)
-                .is_none_or(|draft| draft.composer.read(cx).value().trim().is_empty() && draft.images.is_empty())
+                    .is_none_or(|draft| {
+                        draft.composer.read(cx).value().trim().is_empty() && draft.images.is_empty()
+                    })
                 && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
-            && (self.draft_owner != Some(thread.id)
-                    || (self.composer.read(cx).value().trim().is_empty() && self.composer_images.is_empty()))
-        }) {
-            return self.select_thread(blank, cx);
+                && (self.draft_owner != Some(thread.id)
+                    || (self.composer.read(cx).value().trim().is_empty()
+                        && self.composer_images.is_empty()))
+        });
+
+        if let Some(blank) = reusable {
+            if let Some(picks) = picks {
+                let thread = &mut self.projects[project].threads[blank];
+                Self::apply_thread_picks(thread, picks);
+            }
+            blank
+        } else {
+            self.next_thread += 1;
+            let mut thread = Thread::with_disabled_skills(self.next_thread, agent, disabled_skills);
+            if let Some(picks) = picks {
+                thread.picks = picks;
+            }
+            self.projects[project].threads.insert(0, thread);
+            if self.project == project && !was_current {
+                self.thread += 1;
+            }
+            0
         }
-        self.next_thread += 1;
-        let thread =
-            Thread::with_disabled_skills(self.next_thread, self.settings.agent, disabled_skills);
-        self.projects[self.project].threads.insert(0, thread);
-        self.select_thread(0, cx);
     }
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
         self.start_thread(cx);
@@ -1678,41 +1894,31 @@ impl Workspace {
     }
 
     pub(super) fn new_thread_in_project(&mut self, proj_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if proj_idx >= self.projects.len() {
+        let Some(project_id) = self.projects.get(proj_idx).map(|p| p.id) else {
             return;
-        }
+        };
         if self.project != proj_idx {
             self.select_project(proj_idx, cx);
         }
-        self.expanded_projects.insert(proj_idx);
-        self.closing_projects.remove(&proj_idx);
+        self.expanded_projects.insert(project_id);
+        self.closing_projects.remove(&project_id);
         self.new_thread(&NewThread, window, cx);
     }
 
     fn build_handoff_digest(&self, thread: &Thread) -> String {
-        self.build_fresh_handoff_brief(self.project, thread, None)
+        self.build_fresh_handoff_brief(thread, None)
     }
 
-    fn build_fresh_handoff_brief(&self, project: usize, thread: &Thread, note: Option<&str>) -> String {
+    fn build_fresh_handoff_brief(&self, thread: &Thread, note: Option<&str>) -> String {
         let agent_name = self
             .settings
             .agents
             .get(thread.agent)
             .map_or("Agent", |spec| spec.name.as_str());
-        let mut digest = match note {
+        match note {
             Some(note) => thread.fresh_note_brief(note, agent_name),
             None => thread.compact_digest(agent_name),
-        };
-        if let Some(root) = self.projects.get(project).and_then(|p| p.path.as_deref())
-            && crate::codebase_index::session_guidance_for_project(root).is_none()
-        {
-            let pack = crate::context_pack::cached_context_pack(root);
-            if !pack.summary.trim().is_empty() {
-                digest.push_str("\n\nProject context:\n");
-                digest.push_str(pack.summary.trim());
-            }
         }
-        digest
     }
 
     fn record_context_limit_notice(thread: &mut Thread, used: u64, window: u64) {
@@ -1730,6 +1936,7 @@ impl Workspace {
         } else {
             format!("{} tokens", fmt(used))
         };
+        thread.pinned_at = None;
         thread.blocks.push(Block::Notice(format!(
             "Context limit reached ({detail}). Handed off to a fresh thread."
         )));
@@ -1740,25 +1947,44 @@ impl Workspace {
             return;
         }
         let token_cap = self.settings.effective_auto_handoff_tokens();
-        let Some((digest, used, window)) = self.current_thread().and_then(|thread| {
-            if thread.id != id
-                || thread.state != ThreadState::Done
-                || !thread.queued.is_empty()
-                || thread.blocks.is_empty()
-                || thread.unloaded
-                || !thread.can_hand_off()
-            {
-                return None;
-            }
-            let (used, window, limit) = thread.context_handoff_limit(token_cap)?;
-            (used >= limit).then(|| (self.build_handoff_digest(thread), used, window))
-        }) else {
+        let Some((digest, used, window, agent, disabled_skills, picks)) =
+            self.current_thread().and_then(|thread| {
+                if thread.id != id
+                    || thread.state != ThreadState::Done
+                    || !thread.queued.is_empty()
+                    || thread.blocks.is_empty()
+                    || thread.unloaded
+                    || !thread.can_hand_off()
+                {
+                    return None;
+                }
+                let (used, window, limit) = thread.context_handoff_limit(token_cap)?;
+                (used >= limit).then(|| {
+                    (
+                        self.build_handoff_digest(thread),
+                        used,
+                        window,
+                        thread.agent,
+                        thread.disabled_skills.clone(),
+                        thread.current_picks(),
+                    )
+                })
+            })
+        else {
             return;
         };
         if let Some(thread) = self.current_thread_mut() {
             Self::record_context_limit_notice(thread, used, window);
         }
-        self.start_thread(cx);
+        let fresh_index = self.prepare_fresh_thread(
+            self.project,
+            agent,
+            disabled_skills,
+            Some(picks),
+            true,
+            cx,
+        );
+        self.select_thread(fresh_index, cx);
         self.focus_draft = true;
         if let Some(fresh_id) = self.current_thread().map(|t| t.id) {
             self.pending_handoff_seed = Some((fresh_id, digest));
@@ -1848,7 +2074,7 @@ impl Workspace {
         let agent = source.agent;
         let disabled_skills = source.disabled_skills.clone();
         let picks = source.current_picks();
-        let brief = self.build_fresh_handoff_brief(project, source, note.as_deref());
+        let brief = self.build_fresh_handoff_brief(source, note.as_deref());
         let was_current = self.project == project && self.thread == index;
 
         let mut queued = {
@@ -1862,36 +2088,14 @@ impl Workspace {
             std::mem::take(&mut source.queued)
         };
 
-        let reusable = self.projects[project].threads.iter().position(|thread| {
-            thread.is_blank()
-                && thread.agent == agent
-                && thread.disabled_skills == disabled_skills
-                && self.pending_draft_owner != Some(thread.id)
-                && self
-                    .drafts
-                    .get(&thread.id)
-                    .is_none_or(|draft| {
-                        draft.composer.read(cx).value().trim().is_empty() && draft.images.is_empty()
-                    })
-                && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
-                && (self.draft_owner != Some(thread.id)
-                    || (self.composer.read(cx).value().trim().is_empty()
-                        && self.composer_images.is_empty()))
-        });
-
-        let fresh_index = if let Some(blank) = reusable {
-            self.projects[project].threads[blank].picks = picks;
-            blank
-        } else {
-            self.next_thread += 1;
-            let mut thread = Thread::with_disabled_skills(self.next_thread, agent, disabled_skills);
-            thread.picks = picks;
-            self.projects[project].threads.insert(0, thread);
-            if self.project == project && !was_current {
-                self.thread += 1;
-            }
-            0
-        };
+        let fresh_index = self.prepare_fresh_thread(
+            project,
+            agent,
+            disabled_skills,
+            Some(picks),
+            was_current,
+            cx,
+        );
         let fresh_id = self.projects[project].threads[fresh_index].id;
 
         if was_current {
@@ -1944,7 +2148,7 @@ impl Workspace {
     }
 
     /// Launch a P-Stack workflow phase, seeding the composer with its bounded
-    /// prompt, cached project context pack, and query-ranked or diff context.
+    /// prompt and query-ranked or diff context.
     pub(super) fn start_pstack_phase(
         &mut self,
         phase: crate::pstack::PStackPhase,
@@ -1952,16 +2156,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let project_path = self.current_project().path.clone();
-        let pack = project_path
-            .as_deref()
-            .map(crate::context_pack::cached_context_pack);
         let composer_text = self.composer.read(cx).value().trim().to_string();
         let task_hint = (!composer_text.is_empty()).then_some(composer_text.as_str());
-        let prompt = phase.prompt_for_project(
-            project_path.as_deref(),
-            pack.as_ref().map(|p| p.summary.as_str()),
-            task_hint,
-        );
+        let prompt = phase.prompt_for_project(project_path.as_deref(), None, task_hint);
         let needs_fresh = matches!(
             phase,
             crate::pstack::PStackPhase::Plan | crate::pstack::PStackPhase::Polish
@@ -2059,6 +2256,10 @@ impl Workspace {
         self.projects[self.project].threads.remove(index);
         self.drafts.remove(&id);
         self.live.retain(|live| *live != id);
+        self.kill_thread_shells(id);
+        self.pending_checkpoints.remove(&id);
+        self.deferred_checkpoints.retain(|d| d.thread_id != id);
+        self.turn_checkpoints.retain(|(tid, _), _| *tid != id);
         if self.queue_edit.as_ref().is_some_and(|(thread, _, _)| *thread == id) {
             self.queue_edit = None;
         }
@@ -2269,6 +2470,42 @@ impl Workspace {
         self.find_own_repo(cx);
         cx.notify();
     }
+    /// Toggle a companion repository folder on `project` (add if absent, remove if linked).
+    pub(super) fn toggle_companion_folder(
+        &mut self,
+        project: usize,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self.projects.get(project) else {
+            return;
+        };
+        let Some(primary) = p.path.as_deref() else {
+            return;
+        };
+        if same_folder(primary, &folder) {
+            return;
+        }
+        if let Some(existing) = p.folders.iter().find(|f| same_folder(f, &folder)).cloned() {
+            self.remove_folder(project, &existing, cx);
+            return;
+        }
+        if p.folders.len() >= crate::companion::MAX_COMPANION_REPOS {
+            return;
+        }
+        self.projects[project].folders.push(folder.clone());
+        if project == self.project {
+            self.reset_skill_measurement();
+        }
+        self.save_projects_logged();
+        self.warm_companion_repo(folder.clone(), cx);
+        if project == self.project {
+            self.refresh_git_for_roots(vec![folder], cx);
+        }
+        self.sync_project_sessions_for_roots(project, cx);
+        cx.notify();
+    }
+
     /// Add folders to a project. Its agents are told about them from their next session on.
     fn add_folders(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.projects.get(project).is_none_or(|p| p.path.is_none()) {
@@ -2285,33 +2522,196 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |s, cx| {
-                let p = &mut s.projects[project];
+                let Some(p) = s.projects.get_mut(project) else {
+                    return;
+                };
+                let mut added = Vec::new();
                 for path in paths {
-                    if !p.roots().contains(&path) {
-                        p.folders.push(path);
+                    if p.folders.len() >= crate::companion::MAX_COMPANION_REPOS {
+                        break;
                     }
+                    if !p.roots().iter().any(|r| same_folder(r, &path)) {
+                        p.folders.push(path.clone());
+                        added.push(path);
+                    }
+                }
+                if added.is_empty() {
+                    return;
                 }
                 if project == s.project {
                     s.reset_skill_measurement();
                 }
                 s.save_projects_logged();
-                s.refresh_git(cx);
+                for folder in &added {
+                    s.warm_companion_repo(folder.clone(), cx);
+                }
+                if project == s.project {
+                    s.refresh_git_for_roots(added, cx);
+                }
+                s.sync_project_sessions_for_roots(project, cx);
                 cx.notify();
             });
         })
         .detach();
     }
     fn remove_folder(&mut self, project: usize, folder: &Path, cx: &mut Context<Self>) {
-        self.projects[project].folders.retain(|f| f != folder);
+        let Some(p) = self.projects.get_mut(project) else {
+            return;
+        };
+        p.folders.retain(|f| !same_folder(f, folder));
         if project == self.project {
             self.reset_skill_measurement();
         }
-        if self.git_repo.as_deref() == Some(folder) {
+        if self.git_repo.as_deref().is_some_and(|r| same_folder(r, folder)) {
             self.git_repo = None;
         }
         self.save_projects_logged();
-        self.refresh_git(cx);
+        if project == self.project {
+            self.refresh_git(cx);
+        }
+        self.sync_project_sessions_for_roots(project, cx);
         cx.notify();
+    }
+
+    /// Warm a companion repository's L0/doc cache off the UI thread (deduplicated).
+    pub(super) fn warm_companion_repo(&self, folder: PathBuf, cx: &mut Context<Self>) {
+        static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
+            std::sync::OnceLock::new();
+        let should_spawn = {
+            let mut in_flight = IN_FLIGHT
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            in_flight.insert(folder.clone())
+        };
+        if !should_spawn {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::companion::warm_companion_sync(&folder);
+                    folder
+                })
+                .await;
+            {
+                let mut in_flight = IN_FLIGHT
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                in_flight.remove(&done);
+            }
+            if crate::companion::cached_status_nonblocking(&done).is_some() {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    /// Hot-sync live agent sessions when a project's linked companion folders change.
+    fn sync_project_sessions_for_roots(&mut self, project: usize, cx: &mut Context<Self>) {
+        let Some(p) = self.projects.get(project) else {
+            return;
+        };
+        let mut to_reconnect = Vec::new();
+        for (thread_idx, t) in p.threads.iter().enumerate() {
+            if t.session.is_some() {
+                if t.is_active() {
+                    self.pending_roots_reconnect.insert(t.id);
+                } else {
+                    self.pending_roots_reconnect.remove(&t.id);
+                    to_reconnect.push(thread_idx);
+                }
+            }
+        }
+        for thread_idx in to_reconnect {
+            self.connect(project, thread_idx, cx);
+        }
+    }
+
+    fn headless_index_agent_spec(&self) -> Option<crate::settings::AgentSpec> {
+        self.current_thread()
+            .and_then(|t| self.settings.agents.get(t.agent))
+            .filter(|s| !matches!(s.auth_status(), crate::agent::AuthStatus::SignedOut))
+            .or_else(|| {
+                self.settings
+                    .agents
+                    .get(self.settings.agent)
+                    .filter(|s| !matches!(s.auth_status(), crate::agent::AuthStatus::SignedOut))
+            })
+            .or_else(|| {
+                self.settings
+                    .agents
+                    .iter()
+                    .find(|s| !matches!(s.auth_status(), crate::agent::AuthStatus::SignedOut))
+            })
+            .or_else(|| self.settings.agents.first())
+            .cloned()
+    }
+
+    /// Trigger headless background doc indexing for a companion repository without
+    /// opening a visible chat thread or touching the composer.
+    pub(super) fn index_companion_docs_headless(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if crate::companion::is_indexing_docs(&folder) {
+            return;
+        }
+        let Some(spec) = self.headless_index_agent_spec() else {
+            return;
+        };
+        let update_only = matches!(
+            crate::companion::cached_status_nonblocking(&folder).map(|s| s.state),
+            Some(
+                crate::companion::CompanionReadyState::DocsFresh { .. }
+                    | crate::companion::CompanionReadyState::DocsStale { .. }
+            )
+        );
+        crate::companion::set_indexing_docs(&folder, true);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::companion::run_headless_doc_index(spec, folder, update_only).await
+                })
+                .await;
+            if let Err(err) = result {
+                eprintln!("chat: companion doc indexing failed: {err}");
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Trigger headless background doc indexing for the current primary project
+    /// into `.codebase-indexer/docs/` without opening a foreground thread.
+    pub(super) fn index_primary_docs_headless(&mut self, update_only: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.current_project().path.clone() else {
+            return;
+        };
+        if crate::companion::is_indexing_docs(&root) {
+            return;
+        }
+        let Some(spec) = self.headless_index_agent_spec() else {
+            return;
+        };
+        crate::companion::set_indexing_docs(&root, true);
+        cx.notify();
+        let root_for_cache = root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::companion::run_headless_primary_doc_index(spec, root, update_only).await
+                })
+                .await;
+            if let Err(err) = result {
+                eprintln!("chat: primary doc indexing failed: {err}");
+            }
+            side::invalidate_codebase_index_ui_cache(&root_for_cache);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
     /// Move a project to another place in the sidebar. Chats stay first.
     fn move_project(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
@@ -2330,13 +2730,16 @@ impl Workspace {
         };
         self.project = moved(self.project);
         self.renaming = self.renaming.map(moved);
-        self.expanded_projects = std::mem::take(&mut self.expanded_projects).into_iter().map(moved).collect();
-        self.folder_motions = std::mem::take(&mut self.folder_motions).into_iter().map(|(k, v)| (moved(k), v)).collect();
-        self.closing_projects = std::mem::take(&mut self.closing_projects).into_iter().map(|(k, v)| (moved(k), v)).collect();
-        self.expanded_project_threads = std::mem::take(&mut self.expanded_project_threads).into_iter().map(moved).collect();
-        self.project_threads_motions = std::mem::take(&mut self.project_threads_motions).into_iter().map(|(k, v)| (moved(k), v)).collect();
-        self.closing_project_threads = std::mem::take(&mut self.closing_project_threads).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.rail_flyout = self.rail_flyout.map(|(idx, pinned)| (moved(idx), pinned));
+        self.rail_flyout_dismissed = self.rail_flyout_dismissed.map(|(idx, at)| (moved(idx), at));
+        if let Some(hits) = &mut self.thread_hits {
+            hits.project = moved(hits.project);
+        }
+        if let Some((proj, _, _)) = &mut self.thread_searching {
+            *proj = moved(*proj);
+        }
+        self.renaming_thread = self.renaming_thread.map(|(proj, thread)| (moved(proj), thread));
+        self.emoji_picker = self.emoji_picker.map(|(proj, pos)| (moved(proj), pos));
         self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.save_projects_logged();
@@ -2495,6 +2898,7 @@ impl Workspace {
             && self
                 .settings
                 .is_mcp_enabled_for(project_path, crate::revisit::SERVER_NAME);
+        let allow_git_push_pr = self.settings.allow_git_push_pr_for_project(project_path);
         let t = &mut self.projects[project].threads[thread];
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
@@ -2516,7 +2920,7 @@ impl Workspace {
                 ztk_compression: self.settings.ztk_compression,
                 revisit_ui,
                 revisit_ui_script: self.settings.revisit_ui_script.clone(),
-                allow_git_push_pr: self.settings.allow_git_push_pr == Some(true),
+                allow_git_push_pr,
                 codebase_indexer: self.settings.codebase_indexer_enabled(),
                 disabled_skills: t.disabled_skills.clone(),
                 ..Default::default()
@@ -2603,6 +3007,7 @@ impl Workspace {
             _driver: driver,
             _listener: listener,
         });
+        Self::sync_thread_work_mode(t);
         self.live.retain(|l| *l != id);
         self.live.push(id);
         self.stop_idle_agents();
@@ -2630,6 +3035,9 @@ impl Workspace {
                         if let Some(reply) = reply {
                             let _ = reply.send(result);
                         }
+                    }
+                    crate::worktree_tool::Message::RefreshRepo { folder } => {
+                        s.refresh_git_for_roots(vec![folder], cx);
                     }
                 });
                 if handled.is_err() {
@@ -2898,26 +3306,56 @@ impl Workspace {
         }
         let auto_approve_read_only = self.settings.auto_approve_read_only_enabled();
         let was_busy = thread.state.busy();
+        let is_ready = matches!(&event, Event::Ready { .. });
+        let finished_turn_block = matches!(&event, Event::TurnEnded(_))
+            .then(|| thread.active_turn_start())
+            .flatten();
         let auto_answered = if let Event::Permission { id, tool, title, kind, answers } = &event {
             let tool_kind = (*kind).or_else(|| thread.tool_kind(tool));
-            let should_auto = thread.allow_all_permissions
-                || (auto_approve_read_only
-                    && tool_kind.is_some_and(crate::agent::Kind::is_read_only));
-            if should_auto
-                && let Some(allow) = answers.iter().find(|a| a.allow)
-            {
-                let (perm_id, allow_id, allow_name) = (*id, allow.id.clone(), allow.name.clone());
+            let blocked_in_plan = thread.work_mode == crate::model::WorkMode::Plan
+                && !tool_kind.is_some_and(crate::agent::Kind::is_read_only);
+            if blocked_in_plan {
+                let deny = answers.iter().find(|a| !a.allow);
+                let (perm_id, deny_id, deny_name) = (
+                    *id,
+                    deny.map(|a| a.id.clone()),
+                    deny.map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Blocked (Plan)".into()),
+                );
                 thread.blocks.push(Block::Permission(crate::model::Permission {
                     id: perm_id,
                     title: title.clone(),
                     answers: answers.clone(),
-                    chosen: Some(allow_name),
+                    chosen: Some(deny_name),
                     tool: tool.clone(),
                 }));
-                thread.send(Command::Answer { id: perm_id, answer: Some(allow_id) });
+                thread.blocks.push(Block::Notice(
+                    "Blocked mutating tool in Plan mode (press Tab for Build).".into(),
+                ));
+                thread.invalidate_transcript();
+                thread.send(Command::Answer { id: perm_id, answer: deny_id });
                 true
             } else {
-                false
+                let should_auto = thread.allow_all_permissions
+                    || (auto_approve_read_only
+                        && tool_kind.is_some_and(crate::agent::Kind::is_read_only));
+                if should_auto
+                    && let Some(allow) = answers.iter().find(|a| a.allow)
+                {
+                    let (perm_id, allow_id, allow_name) = (*id, allow.id.clone(), allow.name.clone());
+                    thread.blocks.push(Block::Permission(crate::model::Permission {
+                        id: perm_id,
+                        title: title.clone(),
+                        answers: answers.clone(),
+                        chosen: Some(allow_name),
+                        tool: tool.clone(),
+                    }));
+                    thread.invalidate_transcript();
+                    thread.send(Command::Answer { id: perm_id, answer: Some(allow_id) });
+                    true
+                } else {
+                    false
+                }
             }
         } else {
             false
@@ -2950,6 +3388,14 @@ impl Workspace {
         if !auto_answered {
             thread.apply(event);
         }
+        if is_ready {
+            Self::sync_thread_work_mode(thread);
+        }
+        let next_queued_turn_block = finished_turn_block.and_then(|finished_tb| {
+            thread
+                .active_turn_start()
+                .filter(|next_tb| *next_tb != finished_tb)
+        });
         // A turn that finishes out of sight waits to be read.
         let ended = was_busy && matches!(thread.state, ThreadState::Done | ThreadState::Failed);
         if ended && !seen {
@@ -2983,9 +3429,114 @@ impl Workspace {
         if let Some(spec) = antigravity_turn_end {
             self.refresh_antigravity_usage_for(spec, cx);
         }
+        if let Some(turn_block) = finished_turn_block {
+            let turn_meta = self
+                .projects
+                .iter()
+                .flat_map(|p| &p.threads)
+                .find(|t| t.id == id)
+                .map(|t| {
+                    let pre_sha = self
+                        .turn_checkpoints
+                        .get(&(id, turn_block))
+                        .cloned()
+                        .or_else(|| {
+                            t.turn_checkpoints
+                                .iter()
+                                .rev()
+                                .find(|(idx, _)| *idx == turn_block)
+                                .map(|(_, sha)| sha.clone())
+                        });
+                    (pre_sha, t.worktrees.clone())
+                });
+            if let Some((pre_sha, worktrees)) = turn_meta
+                && let Some(root) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.threads.iter().any(|t| t.id == id))
+                    .and_then(|p| resolve_active_roots(p.roots(), Some(&worktrees)).into_iter().next())
+            {
+                cx.spawn(async move |this, cx| {
+                    let computed = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let post_sha = crate::git::create_tree_checkpoint(&root).ok()?;
+                            let files = if let Some(pre) = &pre_sha {
+                                crate::git::diff_tree_numstat(&root, pre, &post_sha)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|(path, adds, dels)| crate::model::TurnFileStat {
+                                        path,
+                                        adds,
+                                        dels,
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            Some((pre_sha, post_sha, files))
+                        })
+                        .await;
+                    let Some((pre_sha, post_sha, files)) = computed else {
+                        return;
+                    };
+                    let _ = this.update(cx, |s, cx| {
+                        let Some(t) = s
+                            .projects
+                            .iter_mut()
+                            .flat_map(|p| &mut p.threads)
+                            .find(|t| t.id == id)
+                        else {
+                            return;
+                        };
+                        let mut changed = false;
+                        if pre_sha.is_some()
+                            && matches!(t.blocks.get(turn_block), Some(Block::User(_)))
+                        {
+                            let summary = crate::model::TurnDiffSummary {
+                                turn_block,
+                                pre_tree: pre_sha,
+                                post_tree: Some(post_sha.clone()),
+                                files,
+                            };
+                            if let Some(slot) =
+                                t.turn_diffs.iter_mut().find(|d| d.turn_block == turn_block)
+                            {
+                                *slot = summary;
+                            } else {
+                                t.turn_diffs.push(summary);
+                            }
+                            t.invalidate_transcript();
+                            changed = true;
+                        }
+                        if let Some(next_tb) = next_queued_turn_block
+                            && matches!(t.blocks.get(next_tb), Some(Block::User(_)))
+                            && !s.turn_checkpoints.contains_key(&(id, next_tb))
+                        {
+                            s.turn_checkpoints.insert((id, next_tb), post_sha.clone());
+                            t.turn_checkpoints.push((next_tb, post_sha));
+                            changed = true;
+                        }
+                        if changed {
+                            s.save_soon(cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        let token_cap = self.settings.effective_auto_handoff_tokens();
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
         };
+        if thread.is_pinned()
+            && thread
+                .context_handoff_limit(token_cap)
+                .is_some_and(|(used, _, limit)| used >= limit)
+        {
+            thread.pinned_at = None;
+        }
         if failed_to_open && let Some(problem) = &mut thread.problem {
             let name = self.settings.agents.get(thread.agent).map_or("the agent", |a| a.name.as_str());
             problem.push_str(&format!("\nCheck that {name} is installed and signed in, then send your message again."));
@@ -2998,6 +3549,21 @@ impl Workspace {
             self.advance_switch(project, index, cx);
         } else if ended && current {
             self.maybe_auto_handoff(id, cx);
+        }
+        if self.pending_roots_reconnect.contains(&id)
+            && let Some((project, index)) = self.projects.iter().enumerate().find_map(|(p, project)| {
+                project.threads.iter().position(|t| t.id == id).map(|i| (p, i))
+            })
+            && !self.projects[project].threads[index].is_active()
+        {
+            self.pending_roots_reconnect.remove(&id);
+            if self.projects[project].threads[index]
+                .session
+                .as_ref()
+                .is_some_and(|s| s.generation == generation)
+            {
+                self.connect(project, index, cx);
+            }
         }
         // Follow new output only while pinned, so scrolling back to read isn't
         // undone by the next chunk, nor by a drag on the scrollbar.
@@ -3354,6 +3920,7 @@ impl Workspace {
                 p.chosen = Some(answer.as_ref().map_or("Dismissed".into(), |(_, name)| name.clone()));
             }
         }
+        thread.invalidate_transcript();
         thread.send(Command::Answer { id, answer: answer.map(|(id, _)| id) });
         thread.resume_from_wait();
         let cleared = (!thread.awaiting_user()).then_some(thread.id);
@@ -3368,6 +3935,58 @@ impl Workspace {
         let Some(thread) = self.current_thread_mut() else {
             return;
         };
+        if thread.work_mode == crate::model::WorkMode::Plan {
+            let pending_ro: HashMap<u64, bool> = thread
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Permission(p) if p.chosen.is_none() => Some((
+                        p.id,
+                        thread
+                            .tool_kind(&p.tool)
+                            .is_some_and(crate::agent::Kind::is_read_only),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let mut responses = Vec::new();
+            let mut blocked_any = false;
+            for block in &mut thread.blocks {
+                if let Block::Permission(p) = block
+                    && p.chosen.is_none()
+                {
+                    let read_only = pending_ro.get(&p.id).copied().unwrap_or(false);
+                    if read_only && let Some(allow) = p.answers.iter().find(|a| a.allow) {
+                        p.chosen = Some(allow.name.clone());
+                        responses.push((p.id, Some(allow.id.clone())));
+                    } else {
+                        let deny = p.answers.iter().find(|a| !a.allow);
+                        p.chosen = Some(
+                            deny.map(|a| a.name.clone())
+                                .unwrap_or_else(|| "Blocked (Plan)".into()),
+                        );
+                        responses.push((p.id, deny.map(|a| a.id.clone())));
+                        blocked_any = true;
+                    }
+                }
+            }
+            for (id, answer) in responses {
+                thread.send(Command::Answer { id, answer });
+            }
+            if blocked_any {
+                thread.blocks.push(Block::Notice(
+                    "Blocked mutating tool in Plan mode (press Tab for Build).".into(),
+                ));
+            }
+            thread.invalidate_transcript();
+            thread.resume_from_wait();
+            let cleared = (!thread.awaiting_user()).then_some(thread.id);
+            if let Some(tid) = cleared {
+                self.clear_thread_attention(tid);
+            }
+            cx.notify();
+            return;
+        }
         thread.allow_all_permissions = true;
         let mut to_send = Vec::new();
         for block in &mut thread.blocks {
@@ -3382,6 +4001,7 @@ impl Workspace {
         for (id, answer_id) in to_send {
             thread.send(Command::Answer { id, answer: Some(answer_id) });
         }
+        thread.invalidate_transcript();
         thread.resume_from_wait();
         let cleared = (!thread.awaiting_user()).then_some(thread.id);
         if let Some(tid) = cleared {
@@ -3630,9 +4250,616 @@ impl Workspace {
             self.ask_inputs.insert(key, input);
         }
     }
+    fn kill_process_and_group(proc: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            let pid = proc.id();
+            if pid > 0 && pid <= i32::MAX as u32 {
+                unsafe extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                unsafe {
+                    let _ = kill(-(pid as i32), 9);
+                }
+            }
+        }
+        let _ = proc.kill();
+    }
+
+    fn kill_child_process(
+        child: &std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    ) {
+        if let Ok(mut guard) = child.lock()
+            && let Some(proc) = guard.as_mut()
+        {
+            Self::kill_process_and_group(proc);
+        }
+    }
+
+    fn cancel_running_shells_for_thread(&mut self, thread_id: usize, cx: &mut Context<Self>) {
+        self.kill_thread_shells(thread_id);
+        if let Some(t) = self
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.threads)
+            .find(|t| t.id == thread_id)
+        {
+            let mut stopped_shell = false;
+            for block in &mut t.blocks {
+                if let Block::Shell(exec) = block
+                    && exec.running
+                {
+                    exec.running = false;
+                    stopped_shell = true;
+                }
+            }
+            if stopped_shell {
+                t.invalidate_transcript();
+                self.save_soon(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn kill_thread_shells(&mut self, thread_id: usize) {
+        let ids: Vec<u64> = self
+            .running_shells
+            .iter()
+            .filter(|(_, s)| s.thread_id == thread_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(shell) = self.running_shells.remove(&id) {
+                shell
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Self::kill_child_process(&shell.child);
+            }
+        }
+    }
+
+    fn kill_all_running_shells(&mut self) {
+        for (_, shell) in self.running_shells.drain() {
+            shell
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Self::kill_child_process(&shell.child);
+        }
+    }
+
+    fn sync_thread_work_mode(thread: &mut Thread) {
+        let is_plan = thread.work_mode == crate::model::WorkMode::Plan;
+        thread.send(Command::SetPlanMode(is_plan));
+        let Some(mode_idx) = thread
+            .settings
+            .iter()
+            .position(|s| s.role == crate::agent::Role::Mode)
+        else {
+            return;
+        };
+        let setting_id = thread.settings[mode_idx].id.clone();
+        let current = thread.settings[mode_idx].current.clone();
+        let plan_choice_id = thread.settings[mode_idx]
+            .choices
+            .iter()
+            .find(|c| {
+                c.id.eq_ignore_ascii_case("plan") || c.name.eq_ignore_ascii_case("plan")
+            })
+            .map(|c| c.id.clone());
+        let target_id = if is_plan {
+            let is_already_plan = plan_choice_id.as_deref() == Some(current.as_str())
+                || current.eq_ignore_ascii_case("plan");
+            if !is_already_plan && !current.is_empty() {
+                thread.build_mode_choice = Some(current.clone());
+            }
+            plan_choice_id
+        } else {
+            let saved = thread.build_mode_choice.take();
+            saved
+                .filter(|id| {
+                    thread.settings[mode_idx]
+                        .choices
+                        .iter()
+                        .any(|c| c.id == *id)
+                })
+                .or_else(|| {
+                    thread.settings[mode_idx]
+                        .choices
+                        .iter()
+                        .find(|c| {
+                            !c.id.eq_ignore_ascii_case("plan")
+                                && !c.name.eq_ignore_ascii_case("plan")
+                        })
+                        .map(|c| c.id.clone())
+                })
+        };
+        if let Some(choice) = target_id
+            && current != choice
+        {
+            thread.settings[mode_idx].current = choice.clone();
+            thread.send(Command::Set {
+                setting: setting_id,
+                choice,
+            });
+        }
+    }
+
+    pub(super) fn toggle_work_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread_mut() else {
+            return;
+        };
+        thread.work_mode = match thread.work_mode {
+            crate::model::WorkMode::Build => crate::model::WorkMode::Plan,
+            crate::model::WorkMode::Plan => crate::model::WorkMode::Build,
+        };
+        Self::sync_thread_work_mode(thread);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    fn format_unconsumed_shell_outputs(thread: &Thread) -> String {
+        let outputs = thread.unconsumed_shell_outputs();
+        if outputs.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for (idx, exec) in outputs.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let code = exec
+                .exit_code
+                .map_or_else(|| "none".to_string(), |c| c.to_string());
+            let cmd_escaped = exec.command.replace('"', "&quot;");
+            out.push_str(&format!(
+                "<shell_output command=\"{cmd_escaped}\" exit_code=\"{code}\">\n{}\n</shell_output>",
+                exec.output.trim_end()
+            ));
+        }
+        out
+    }
+
+    pub(super) fn submit_shell_command(
+        &mut self,
+        raw_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd_str) = composer_keys::extract_shell_command(&raw_text)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.composer.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        };
+        let cwd = self.active_roots().into_iter().next().unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+        });
+        let shell_id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        let Some(thread) = self.current_thread_mut() else {
+            return;
+        };
+        let thread_id = thread.id;
+        thread.blocks.push(Block::Shell(crate::model::ShellExecution {
+            id: shell_id,
+            command: cmd_str.clone(),
+            cwd: cwd.clone(),
+            output: String::new(),
+            exit_code: None,
+            running: true,
+            attached_to_agent: true,
+            consumed: false,
+            at: crate::model::now_ms(),
+        }));
+        self.composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        prune_file_mentions(&mut self.file_mentions.borrow_mut());
+        self.composer_images.clear();
+        self.active = 0;
+        self.follow = true;
+        self.transcript.scroll_to_bottom();
+        self.save_soon(cx);
+        cx.notify();
+
+        let child_slot: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.running_shells.insert(
+            shell_id,
+            RunningShell {
+                thread_id,
+                child: child_slot.clone(),
+                cancelled: cancelled.clone(),
+            },
+        );
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    run_bounded_shell_command(&cmd_str, &cwd, &child_slot, &cancelled)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.running_shells.remove(&shell_id);
+                if let Some(t) = s
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.threads)
+                    .find(|t| t.id == thread_id)
+                {
+                    let (output, exit_code) = result;
+                    for block in &mut t.blocks {
+                        if let Block::Shell(exec) = block
+                            && exec.id == shell_id
+                        {
+                            exec.output = output;
+                            exec.exit_code = exit_code;
+                            exec.running = false;
+                            break;
+                        }
+                    }
+                    t.invalidate_transcript();
+                    s.save_soon(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn revert_to_turn(
+        &mut self,
+        turn_block: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project;
+        let thread_idx = self.thread;
+        if let (Some(store), Some(t)) = (
+            &self.store,
+            self.projects[project].threads.get_mut(thread_idx),
+        ) && t.unloaded
+        {
+            store.load_blocks(t);
+        }
+        let Some(t) = self.projects[project].threads.get(thread_idx) else {
+            return;
+        };
+        if t.state.busy() || !matches!(t.blocks.get(turn_block), Some(Block::User(_))) {
+            return;
+        }
+        let thread_id = t.id;
+        let pre_sha = self
+            .turn_checkpoints
+            .get(&(thread_id, turn_block))
+            .cloned()
+            .or_else(|| {
+                t.turn_checkpoints
+                    .iter()
+                    .rev()
+                    .find(|(idx, _)| *idx == turn_block)
+                    .map(|(_, sha)| sha.clone())
+            });
+        let root = self.active_roots().into_iter().next();
+
+        let shell_ids_to_kill: Vec<u64> = self
+            .running_shells
+            .iter()
+            .filter(|(_, s)| s.thread_id == thread_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for sid in shell_ids_to_kill {
+            let truncated_away = self.projects[project].threads[thread_idx].blocks[turn_block..]
+                .iter()
+                .any(|b| matches!(b, Block::Shell(exec) if exec.id == sid));
+            if truncated_away && let Some(shell) = self.running_shells.remove(&sid) {
+                shell
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Self::kill_child_process(&shell.child);
+            }
+        }
+
+        let Some(thread) = self.projects[project].threads.get_mut(thread_idx) else {
+            return;
+        };
+        let Some(prompt_text) = thread.truncate_to_turn(turn_block) else {
+            return;
+        };
+        thread.session = None;
+        self.live.retain(|&live_id| live_id != thread_id);
+        self.turn_checkpoints
+            .retain(|(tid, idx), _| *tid != thread_id || *idx < turn_block);
+        take_matching_handoff_seed(&mut self.pending_handoff_seed, thread_id);
+
+        self.composer.update(cx, |input, cx| {
+            input.set_value(prompt_text, window, cx);
+            input.focus(window, cx);
+        });
+
+        if let (Some(pre_sha), Some(root)) = (pre_sha, root) {
+            self.next_revert_id = self.next_revert_id.wrapping_add(1);
+            let revert_id = self.next_revert_id;
+            self.reverting_restores.insert(revert_id, root.clone());
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::git::restore_tree_checkpoint_clean(&root, &pre_sha)
+                    })
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    s.reverting_restores.remove(&revert_id);
+                    if let Err(err) = res
+                        && let Some(t) = s
+                            .projects
+                            .iter_mut()
+                            .flat_map(|p| &mut p.threads)
+                            .find(|t| t.id == thread_id)
+                    {
+                        t.blocks.push(Block::Notice(
+                            format!("Git revert warning: {err}").into(),
+                        ));
+                        t.invalidate_transcript();
+                    }
+                    let mut remaining = Vec::new();
+                    let mut ready = Vec::new();
+                    for item in s.deferred_checkpoints.drain(..) {
+                        let busy = s
+                            .reverting_restores
+                            .values()
+                            .any(|r| r == &item.root || same_folder(r, &item.root));
+                        if busy {
+                            remaining.push(item);
+                        } else {
+                            ready.push(item);
+                        }
+                    }
+                    s.deferred_checkpoints = remaining;
+                    for item in ready {
+                        if s.pending_checkpoints
+                            .get(&item.thread_id)
+                            .is_some_and(|p| p.generation == item.generation)
+                        {
+                            s.spawn_pre_turn_checkpoint(
+                                item.thread_id,
+                                item.generation,
+                                item.root,
+                                item.shown,
+                                item.text,
+                                cx,
+                            );
+                        }
+                    }
+                    s.refresh_git(cx);
+                    s.refresh_listings(cx);
+                    s.save_soon(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if let Some(thread) = self.projects[project].threads.get_mut(thread_idx) {
+            thread.blocks.push(Block::Notice(
+                "Messages reverted; no git checkpoint was recorded for this turn.".into(),
+            ));
+            thread.invalidate_transcript();
+        }
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub(super) fn fork_from_turn(
+        &mut self,
+        turn_block: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project;
+        let thread_idx = self.thread;
+        if let (Some(store), Some(t)) = (
+            &self.store,
+            self.projects[project].threads.get_mut(thread_idx),
+        ) && t.unloaded
+        {
+            store.load_blocks(t);
+        }
+        let Some(source) = self.projects[project].threads.get(thread_idx) else {
+            return;
+        };
+        let agent_name = self
+            .settings
+            .agents
+            .get(source.agent)
+            .map_or("Assistant", |a| a.name.as_str());
+        let new_id = self.next_thread + 1;
+        let base_title = source.title.trim();
+        let fork_title: SharedString = if base_title.is_empty() {
+            "Forked thread".into()
+        } else {
+            format!("{base_title} (fork)").into()
+        };
+        let Some(forked) = source.fork_snapshot(turn_block, new_id, fork_title, agent_name) else {
+            return;
+        };
+        self.next_thread = new_id;
+        for (idx, sha) in &forked.turn_checkpoints {
+            self.turn_checkpoints.insert((forked.id, *idx), sha.clone());
+        }
+        let max_shell = forked
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Shell(s) => Some(s.id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.next_shell_id = self.next_shell_id.max(max_shell.saturating_add(1));
+        self.projects[project].threads.insert(0, forked);
+        self.select_thread(0, cx);
+        self.active = 0;
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_turn_diff(&mut self, turn_block: usize, cx: &mut Context<Self>) {
+        self.open_turn_diff_panel(cx);
+        let root = self.active_roots().into_iter().next();
+        let first_path = self
+            .current_thread()
+            .and_then(|t| t.diff_summary_for_turn(turn_block))
+            .and_then(|s| s.files.into_iter().next())
+            .map(|f| {
+                if f.path.is_absolute() {
+                    f.path
+                } else if let Some(root) = &root {
+                    root.join(f.path)
+                } else {
+                    f.path
+                }
+            });
+        if let Some(abs_path) = first_path {
+            let dirty_unstaged = self
+                .git_snapshots
+                .values()
+                .filter_map(|r| r.as_ref().ok())
+                .any(|s| {
+                    s.entries.iter().any(|e| {
+                        let p = s.root.join(&e.path);
+                        (p == abs_path || same_folder(&p, &abs_path)) && e.unstaged()
+                    })
+                });
+            let kind = if dirty_unstaged {
+                TabKind::GitDiff(abs_path, false)
+            } else {
+                TabKind::Diff(abs_path)
+            };
+            self.open(kind, cx);
+        }
+    }
+
+    fn attach_pending_thread_context(thread: &mut Thread, text: String) -> String {
+        let mut prefix = String::new();
+        if let Some(fork_ctx) = thread.pending_fork_context.take()
+            && !fork_ctx.trim().is_empty()
+        {
+            prefix.push_str(&fork_ctx);
+            prefix.push_str("\n\n");
+        }
+        let shell_ctx = Self::format_unconsumed_shell_outputs(thread);
+        if !shell_ctx.is_empty() {
+            prefix.push_str(&shell_ctx);
+            prefix.push_str("\n\n");
+            thread.mark_shell_outputs_consumed();
+        }
+        if prefix.is_empty() {
+            text
+        } else {
+            format!("{prefix}{text}")
+        }
+    }
+
+    fn spawn_pre_turn_checkpoint(
+        &mut self,
+        thread_id: usize,
+        generation: u64,
+        root: PathBuf,
+        shown: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let sha = cx
+                .background_executor()
+                .spawn(async move { crate::git::create_tree_checkpoint(&root) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(pending) = s.pending_checkpoints.get(&thread_id) else {
+                    return;
+                };
+                if pending.generation != generation {
+                    return;
+                }
+                s.pending_checkpoints.remove(&thread_id);
+                let Some(t) = s
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.threads)
+                    .find(|t| t.id == thread_id)
+                else {
+                    return;
+                };
+                let held_queued = std::mem::take(&mut t.queued);
+                t.state = ThreadState::Idle;
+                let block_idx = t.blocks.len();
+                if let Ok(sha) = sha {
+                    s.turn_checkpoints.insert((thread_id, block_idx), sha.clone());
+                    t.turn_checkpoints.push((block_idx, sha));
+                }
+                let final_text = Self::attach_pending_thread_context(t, text);
+                t.submit(shown, final_text, false);
+                t.queued.extend(held_queued);
+                s.save_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.current_thread() {
+            let thread_id = thread.id;
             thread.send(Command::Cancel);
+            self.kill_thread_shells(thread_id);
+            self.deferred_checkpoints.retain(|d| d.thread_id != thread_id);
+            if let Some(pending) = self.pending_checkpoints.remove(&thread_id)
+                && let Some(t) = self.current_thread_mut()
+            {
+                t.blocks.push(Block::User(crate::model::Message::now(pending.shown)));
+                t.notice("Stopped");
+                t.state = ThreadState::Idle;
+                self.save_soon(cx);
+            }
+            if let Some(t) = self.current_thread_mut() {
+                let mut changed = false;
+                let mut dismissed_ids = Vec::new();
+                for block in &mut t.blocks {
+                    match block {
+                        Block::Permission(p) if p.chosen.is_none() => {
+                            p.chosen = Some("Dismissed".into());
+                            dismissed_ids.push(p.id);
+                            changed = true;
+                        }
+                        Block::Shell(exec) if exec.running => {
+                            exec.running = false;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                for perm_id in dismissed_ids {
+                    t.send(Command::Answer { id: perm_id, answer: None });
+                }
+                let clear_attention = if changed {
+                    t.resume_from_wait();
+                    t.invalidate_transcript();
+                    !t.awaiting_user()
+                } else {
+                    false
+                };
+                if changed {
+                    if clear_attention {
+                        self.clear_thread_attention(thread_id);
+                    }
+                    self.save_soon(cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -3650,6 +4877,10 @@ impl Workspace {
         self.close_queued_edit(false, false, window, cx);
         self.activate_pending_draft(window, cx);
         let draft = self.composer.read(cx).value();
+        if composer_keys::is_shell_input(&draft) {
+            self.submit_shell_command(draft.to_string(), window, cx);
+            return;
+        }
         let mentions = self.file_mentions.borrow();
         let title = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Names);
         let shown = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Chips);
@@ -3689,67 +4920,117 @@ impl Workspace {
                     return None;
                 }
                 let (used, win_size, limit) = thread.context_handoff_limit(token_cap)?;
-                (used >= limit).then(|| (self.build_handoff_digest(thread), used, win_size))
+                (used >= limit).then(|| {
+                    (
+                        self.build_handoff_digest(thread),
+                        used,
+                        win_size,
+                        thread.agent,
+                        thread.disabled_skills.clone(),
+                        thread.current_picks(),
+                    )
+                })
             })
             .flatten();
-        let (project, index, text) = if let Some((digest, used, win_size)) = handoff {
-            if let Some(thread) = self.current_thread_mut() {
-                Self::record_context_limit_notice(thread, used, win_size);
-            }
-            self.start_thread(cx);
-            self.activate_pending_draft(window, cx);
-            let combined = format!("{digest}\n\nNext task:\n{text}");
-            (self.project, self.thread, combined)
-        } else if let Some((target_id, digest)) = self.pending_handoff_seed.take()
-            && self.current_thread().is_some_and(|t| t.id == target_id)
-            && !digest.trim().is_empty()
-        {
-            (project, index, format!("{digest}\n\nNext task:\n{text}"))
-        } else {
-            (project, index, text)
-        };
+        let (project, index, text) =
+            if let Some((digest, used, win_size, agent, disabled_skills, picks)) = handoff {
+                if let Some(thread) = self.current_thread_mut() {
+                    Self::record_context_limit_notice(thread, used, win_size);
+                }
+                let fresh_index = self.prepare_fresh_thread(
+                    project,
+                    agent,
+                    disabled_skills,
+                    Some(picks),
+                    true,
+                    cx,
+                );
+                self.select_thread(fresh_index, cx);
+                self.activate_pending_draft(window, cx);
+                let combined = format!("{digest}\n\nNext task:\n{text}");
+                (self.project, self.thread, combined)
+            } else if let Some(current_id) = self.current_thread().map(|t| t.id)
+                && let Some(digest) =
+                    take_matching_handoff_seed(&mut self.pending_handoff_seed, current_id)
+                && !digest.trim().is_empty()
+            {
+                (project, index, format!("{digest}\n\nNext task:\n{text}"))
+            } else {
+                (project, index, text)
+            };
         let thread = &self.projects[project].threads[index];
+        if thread.blocks.is_empty() && thread.problem.is_none() {
+            let from = self.anchors.borrow().get("composer-box").copied();
+            self.composer_motion.capture(from);
+        }
         if thread.session.is_none() {
             self.connect(project, index, cx);
         }
         let thread = &mut self.projects[project].threads[index];
-        if !steer_now && thread.blocks.is_empty() {
+        if !steer_now && !thread.blocks.iter().any(|b| matches!(b, Block::User(_))) {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
-        let checkpoint_target = (!steer_now).then_some((thread.id, thread.blocks.len()));
-        if steer_now {
-            if thread.can_steer_now() {
-                let _ = thread.steer_now(shown, text);
-            } else if thread.can_interrupt_now() {
-                let _ = thread.interrupt_now(shown, text);
+        let thread_id = thread.id;
+        let should_checkpoint_before_prompt = !steer_now && !thread.state.busy();
+        let root_for_checkpoint = if should_checkpoint_before_prompt {
+            let roots = self.projects[project].roots();
+            resolve_active_roots(roots, Some(&self.projects[project].threads[index].worktrees))
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        if let Some(root) = root_for_checkpoint {
+            self.next_checkpoint_generation = self.next_checkpoint_generation.wrapping_add(1);
+            let generation = self.next_checkpoint_generation;
+            self.pending_checkpoints.insert(
+                thread_id,
+                PendingCheckpoint {
+                    generation,
+                    shown: shown.clone().into(),
+                },
+            );
+            let thread = &mut self.projects[project].threads[index];
+            thread.state = ThreadState::Running;
+            thread.problem = None;
+            thread.invalidate_transcript();
+            let restore_busy = self
+                .reverting_restores
+                .values()
+                .any(|r| r == &root || same_folder(r, &root));
+            if restore_busy {
+                self.deferred_checkpoints.push(DeferredCheckpoint {
+                    thread_id,
+                    generation,
+                    root,
+                    shown,
+                    text,
+                });
             } else {
-                thread.queue_steer(shown, text);
+                self.spawn_pre_turn_checkpoint(thread_id, generation, root, shown, text, cx);
             }
         } else {
-            thread.submit(shown, text, false);
-        }
-        if let Some((thread_id, block_idx)) = checkpoint_target
-            && let Some(root) = self.active_roots().into_iter().next()
-        {
-            cx.spawn(async move |this, cx| {
-                let sha = cx
-                    .background_executor()
-                    .spawn(async move { crate::git::create_tree_checkpoint(&root) })
-                    .await;
-                if let Ok(sha) = sha {
-                    let _ = this.update(cx, |s, _| {
-                        s.turn_checkpoints.insert((thread_id, block_idx), sha);
-                    });
+            let thread = &mut self.projects[project].threads[index];
+            let final_text = Self::attach_pending_thread_context(thread, text);
+            if steer_now {
+                if thread.can_steer_now() {
+                    let _ = thread.steer_now(shown, final_text);
+                } else if thread.can_interrupt_now() {
+                    let _ = thread.interrupt_now(shown, final_text);
+                } else {
+                    thread.queue_steer(shown, final_text);
                 }
-            })
-            .detach();
+            } else {
+                thread.submit(shown, final_text, false);
+            }
         }
-        // `set_value` retains input history; preserve mention metadata so an
-        // undo cannot resurrect a chip without its path or snippet payload.
+        // `set_value` retains input history; cap mention metadata to the 32 most
+        // recent entries so long threads stay bounded while preserving recent undo.
         self.composer.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        prune_file_mentions(&mut self.file_mentions.borrow_mut());
         self.composer_images.clear();
         self.active = 0;
         self.follow = true;
@@ -3769,6 +5050,9 @@ impl Workspace {
         {
             let view = terminal::TerminalView::new(cwd.clone(), cx)
                 .map_err(|e| SharedString::from(e.to_string()));
+            if let Ok(view) = &view {
+                self.attach_terminal_send_to_chat(view, cx);
+            }
             self.terminals
                 .insert(TerminalKey::Folder(cwd.clone()), view);
         }
@@ -3779,6 +5063,9 @@ impl Workspace {
         {
             let view = terminal::TerminalView::new(cwd.clone(), cx)
                 .map_err(|e| SharedString::from(e.to_string()));
+            if let Ok(view) = &view {
+                self.attach_terminal_send_to_chat(view, cx);
+            }
             self.terminals
                 .insert(TerminalKey::Session(*id, cwd.clone()), view);
         }
@@ -3844,6 +5131,55 @@ impl Workspace {
         self.flash = Some(Flash { path, rows: first..=last, at: std::time::Instant::now() });
         cx.notify();
     }
+    fn attach_terminal_send_to_chat(
+        &self,
+        view: &Entity<terminal::TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        view.update(cx, |tv, _| {
+            tv.set_send_to_chat(move |captured, window, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    s.insert_terminal_capture_in_composer(&captured, window, cx);
+                });
+            });
+        });
+    }
+
+    fn insert_terminal_capture_in_composer(
+        &mut self,
+        captured: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if captured.trim().is_empty() {
+            return;
+        }
+        let chat_visible = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.kind == TabKind::Chat)
+            || self.split_tab.as_ref() == Some(&TabKind::Chat);
+        if !chat_visible {
+            self.active = 0;
+        }
+        self.activate_pending_draft(window, cx);
+        let block = mentions::code_block("", captured);
+        self.composer.update(cx, |input, cx| {
+            let existing = input.value().to_string();
+            let updated = if existing.trim().is_empty() {
+                format!("{block}\n")
+            } else if existing.ends_with('\n') {
+                format!("{existing}\n{block}\n")
+            } else {
+                format!("{existing}\n\n{block}\n")
+            };
+            input.set_value(updated, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn focus_terminal(&self, cx: &mut Context<Self>) {
         let key = match &self.tabs[self.active].kind {
             TabKind::Terminal(cwd) => Some(TerminalKey::Folder(cwd.clone())),
@@ -4783,10 +6119,10 @@ impl Workspace {
             .w(px(240.))
             .p_2()
             .gap_1()
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(colors.corner(10.))))
             .border_1()
             .border_color(rgb(colors.popover_border))
-            .rounded(px(10.))
+            .rounded(px(colors.corner(10.)))
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|s, _, window, cx| s.finish_rename(false, window, cx)))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
@@ -4819,7 +6155,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(7.))
+                        .rounded(px(colors.corner(7.)))
                         .cursor_pointer()
                         .text_size(px(16.))
                         .when(selected, |s| {
@@ -4843,10 +6179,10 @@ impl Workspace {
             .w(px(236.))
             .p_2()
             .gap(px(6.))
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(colors.corner(10.))))
             .border_1()
             .border_color(rgb(colors.popover_border))
-            .rounded(px(10.))
+            .rounded(px(colors.corner(10.)))
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|s, _, window, cx| s.close_emoji_picker(window, cx)))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
@@ -4939,6 +6275,13 @@ impl Render for Workspace {
         let colors = palette(cx);
         let show_tabs = self.tabs.len() > 1
             || !matches!(self.tabs.first().map(|tab| &tab.kind), Some(TabKind::Chat));
+        if !show_tabs {
+            let animate = !crate::motion::reduced() && !cfg!(test);
+            self.tab_motion
+                .borrow_mut()
+                .sync(Vec::new(), animate, Instant::now());
+        }
+        let show_tabs = show_tabs || self.tab_motion.borrow().is_moving();
         let active_kind = &self.tabs[self.active].kind;
         let split_view = self.split_tab.as_ref().and_then(|split_kind| {
             let compatible = *split_kind != *active_kind
@@ -4970,24 +6313,13 @@ impl Render for Workspace {
             }
             None => self.content(window, cx),
         };
-        let center = div()
+        let center = ui::col()
             .size_full()
             .min_w_0()
-            .p(px(6.))
-            .pt_0()
-            .bg(rgb(colors.chrome))
-            .child(
-                ui::col()
-                    .size_full()
-                    .min_w_0()
-                    .bg(colors.surface_bg())
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(colors.border))
-                    .overflow_hidden()
-                    .when(show_tabs, |s| s.child(self.tabs_view(window, cx)))
-                    .child(div().flex_1().min_h_0().child(main_pane)),
-            );
+            .bg(colors.pane_bg())
+            .overflow_hidden()
+            .when(show_tabs, |s| s.child(self.tabs_view(window, cx)))
+            .child(div().flex_1().min_h_0().child(main_pane));
         self.observe_prototype_visibility(cx);
         let body = if self.side_motion.is_some() && !crate::motion::reduced() {
             ui::row()
@@ -5078,7 +6410,7 @@ impl Render for Workspace {
         ui::col()
             .relative()
             .size_full()
-            .bg(rgb(colors.chrome))
+            .bg(colors.window_bg())
             .text_color(rgb(colors.text))
             .font_family(crate::theme::ui_font())
             .text_size(px(crate::theme::ui_size()))
@@ -5091,6 +6423,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(|s, _: &OpenLauncher, w, cx| s.open_launcher(w, cx)))
+            .on_action(cx.listener(|s, _: &OpenQuickComposer, w, cx| s.toggle_quick_composer(w, cx)))
             .on_action(cx.listener(|s, _: &OpenThemePicker, w, cx| s.open_theme_picker(w, cx)))
             .on_action(cx.listener(|s, _: &CloseLauncher, w, cx| s.close_launcher(w, cx)))
             .on_action(cx.listener(|s, _: &LauncherUp, w, cx| s.launcher_step(-1, w, cx)))
@@ -5139,6 +6472,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
             .on_action(cx.listener(|s, _: &ShowBudget, _, cx| s.show_side(Side::Budget, cx)))
             .on_action(cx.listener(|s, _: &ShowSkills, _, cx| s.show_side(Side::Skills, cx)))
+            .on_action(cx.listener(|s, _: &ShowCompanions, _, cx| s.show_side(Side::Companions, cx)))
             .on_action(
                 cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(false, window, cx)),
             )
@@ -5150,6 +6484,27 @@ impl Render for Workspace {
                 cx.listener(|s, _: &NewTerminalSession, window, cx| s.new_terminal_session(false, window, cx)),
             )
             .on_action(cx.listener(|s, _: &NewWorktreeThread, _, cx| s.new_worktree_thread(cx)))
+            .on_action(cx.listener(|s, _: &ToggleWorkMode, _, cx| s.toggle_work_mode(cx)))
+            .on_action(cx.listener(|s, _: &ToggleMonospaceUi, _, cx| {
+                let next = !s.settings.monospace_ui;
+                s.set_monospace_ui(next, cx);
+            }))
+            .on_action(cx.listener(|s, _: &RevertTurn, window, cx| {
+                if let Some(turn_block) = s
+                    .current_thread()
+                    .and_then(|t| t.blocks.iter().rposition(|b| matches!(b, Block::User(_))))
+                {
+                    s.revert_to_turn(turn_block, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &ForkTurn, window, cx| {
+                if let Some(turn_block) = s
+                    .current_thread()
+                    .and_then(|t| t.blocks.iter().rposition(|b| matches!(b, Block::User(_))))
+                {
+                    s.fork_from_turn(turn_block, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::open_prefs))
             .on_action(cx.listener(|s, _: &GoToDefinition, window, cx| s.go_to_definition(window, cx)))
             .on_action(cx.listener(|s, _: &FindReferences, window, cx| s.find_references(window, cx)))
@@ -5171,6 +6526,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &OpenFound, _, cx| s.open_found(cx)))
             .on_action(cx.listener(|s, _: &FoundUp, _, cx| s.file_find_step(-1, cx)))
             .on_action(cx.listener(|s, _: &FoundDown, _, cx| s.file_find_step(1, cx)))
+            .on_action(cx.listener(|s, _: &OpenDevServers, _, cx| s.open_dev_servers(cx)))
+            .on_action(cx.listener(|s, _: &StartAllDevServers, _, cx| s.start_all_dev_roots(cx)))
+            .on_action(cx.listener(|s, _: &StopAllDevServers, _, cx| s.stop_all_dev_roots(cx)))
             // Letting go of ⌘ takes the link away from the word under the pointer.
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
             // Escape interrupts the agent, as the transcript says it will.
@@ -5249,6 +6607,8 @@ impl Render for Workspace {
                     s.close_card(cx);
                 } else if s.remote.open {
                     s.close_remote(cx);
+                } else if s.dev_servers_open {
+                    s.close_dev_servers(cx);
                 } else if s.effort_open {
                     s.close_effort(cx);
                 } else if s.usage_open() {
@@ -5268,12 +6628,28 @@ impl Render for Workspace {
                     s.selection.borrow_mut().clear();
                     cx.notify();
                 } else if s.popup.is_none()
+                    && s.current_thread().is_some_and(|t| t.state.busy())
+                {
+                    s.stop(cx);
+                } else if s.popup.is_none()
                     && s.current_thread()
                         .is_some_and(|t| t.first_pending_permission().is_some())
                 {
                     s.answer_first_permission(false, cx);
-                } else if s.popup.is_none() && s.current_thread().is_some_and(|t| t.state.busy()) {
-                    s.stop(cx);
+                } else if s.popup.is_none()
+                    && let Some(tid) = s
+                        .current_thread()
+                        .map(|t| t.id)
+                        .filter(|tid| s.running_shells.values().any(|sh| sh.thread_id == *tid))
+                {
+                    s.cancel_running_shells_for_thread(tid, cx);
+                } else if s.popup.is_none()
+                    && s.composer.read(cx).focus_handle(cx).is_focused(window)
+                    && composer_keys::is_shell_input(&s.composer.read(cx).value())
+                {
+                    s.composer.update(cx, |input, cx| input.set_value("", window, cx));
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             }))
             })
@@ -5285,7 +6661,7 @@ impl Render for Workspace {
                     .min_h_0()
                     .child(div().flex_1().min_w_0().child(main)),
             )
-            .child(self.status(cx))
+            .child(self.status(window, cx))
             .when(self.launcher.open, |root| {
                 root.child(deferred(self.launcher_view(window, cx)).with_priority(4))
             })
@@ -5308,6 +6684,23 @@ impl Render for Workspace {
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(self.remote_view(cx)),
+                    )
+                    .with_priority(2),
+                )
+            })
+            .when(self.dev_servers_open, |root| {
+                let at = self
+                    .anchors
+                    .borrow()
+                    .get(dev_servers::DEV_SERVERS)
+                    .map(|bounds| point(bounds.left(), bounds.top() - px(6.)));
+                root.child(
+                    deferred(
+                        anchored()
+                            .anchor(Corner::BottomLeft)
+                            .position(at.unwrap_or_default())
+                            .snap_to_window_with_margin(px(8.))
+                            .child(self.dev_servers_view(cx)),
                     )
                     .with_priority(2),
                 )
@@ -5559,6 +6952,406 @@ mod listing_tests {
         set.insert(TerminalKey::Session(2, cwd));
         assert_eq!(set.len(), 3);
     }
+
+    #[test]
+    fn take_matching_handoff_seed_preserves_seed_for_other_threads() {
+        use super::take_matching_handoff_seed;
+        let mut slot = Some((42, "Summary from thread 41".to_string()));
+
+        assert_eq!(take_matching_handoff_seed(&mut slot, 99), None);
+        assert_eq!(
+            slot,
+            Some((42, "Summary from thread 41".to_string())),
+            "submitting on another thread must not discard the queued handoff seed"
+        );
+
+        assert_eq!(
+            take_matching_handoff_seed(&mut slot, 42),
+            Some("Summary from thread 41".to_string())
+        );
+        assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn apply_thread_picks_updates_pending_and_live_settings() {
+        use crate::agent::{Choice, Role, Setting};
+        use crate::model::Thread;
+
+        let picks = vec![
+            ("model".to_string(), "opus".to_string()),
+            ("effort".to_string(), "high".to_string()),
+        ];
+
+        let mut cold = Thread::new(1, 0);
+        super::Workspace::apply_thread_picks(&mut cold, picks.clone());
+        assert_eq!(cold.current_picks(), picks);
+
+        let mut warm = Thread::new(2, 0);
+        warm.settings = vec![
+            Setting {
+                id: "model".into(),
+                name: "Model".into(),
+                role: Role::Model,
+                current: "sonnet".into(),
+                choices: vec![
+                    Choice { id: "sonnet".into(), name: "Sonnet".into(), detail: None },
+                    Choice { id: "opus".into(), name: "Opus".into(), detail: None },
+                ],
+            },
+            Setting {
+                id: "effort".into(),
+                name: "Effort".into(),
+                role: Role::Effort,
+                current: "medium".into(),
+                choices: vec![
+                    Choice { id: "medium".into(), name: "Medium".into(), detail: None },
+                    Choice { id: "high".into(), name: "High".into(), detail: None },
+                ],
+            },
+        ];
+        super::Workspace::apply_thread_picks(&mut warm, picks.clone());
+        assert_eq!(warm.current_picks(), picks);
+    }
+
+    #[test]
+    fn prune_file_mentions_caps_to_32_most_recent() {
+        use super::{FileMention, MAX_FILE_MENTION_HISTORY, prune_file_mentions};
+
+        let mut mentions: Vec<FileMention> = (0..45)
+            .map(|i| FileMention {
+                token: format!("tok-{i}"),
+                label: format!("file-{i}.rs"),
+                sent: format!("@src/file-{i}.rs"),
+                reference: format!("src/file-{i}.rs"),
+                icon: "file".into(),
+            })
+            .collect();
+
+        prune_file_mentions(&mut mentions);
+        assert_eq!(mentions.len(), MAX_FILE_MENTION_HISTORY);
+        assert_eq!(mentions.first().unwrap().token, "tok-13");
+        assert_eq!(mentions.last().unwrap().token, "tok-44");
+    }
+
+    #[test]
+    fn sync_thread_work_mode_tracks_plan_and_restores_build_choice() {
+        use crate::agent::{Choice, Command, Role, Setting};
+        use crate::model::{Session, Thread, WorkMode};
+
+        let mut thread = Thread::new(1, 0);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        thread.session = Some(Session {
+            generation: 1,
+            commands: tx,
+            _driver: gpui::Task::ready(()),
+            _listener: gpui::Task::ready(()),
+        });
+        thread.settings = vec![Setting {
+            id: "mode".into(),
+            name: "Mode".into(),
+            role: Role::Mode,
+            current: "code".into(),
+            choices: vec![
+                Choice { id: "code".into(), name: "Code".into(), detail: None },
+                Choice { id: "plan".into(), name: "Plan".into(), detail: None },
+            ],
+        }];
+
+        thread.work_mode = WorkMode::Plan;
+        super::Workspace::sync_thread_work_mode(&mut thread);
+        assert_eq!(thread.build_mode_choice.as_deref(), Some("code"));
+        assert_eq!(thread.settings[0].current, "plan");
+
+        thread.work_mode = WorkMode::Build;
+        super::Workspace::sync_thread_work_mode(&mut thread);
+        assert_eq!(thread.settings[0].current, "code");
+        assert!(thread.build_mode_choice.is_none());
+
+        let mut seen = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            seen.push(cmd);
+        }
+        assert!(matches!(seen[0], Command::SetPlanMode(true)));
+        assert!(matches!(
+            seen[1],
+            Command::Set { ref setting, ref choice } if setting == "mode" && choice == "plan"
+        ));
+        assert!(matches!(seen[2], Command::SetPlanMode(false)));
+        assert!(matches!(
+            seen[3],
+            Command::Set { ref setting, ref choice } if setting == "mode" && choice == "code"
+        ));
+    }
+
+    #[test]
+    fn format_unconsumed_shell_outputs_formats_xml_frame() {
+        use crate::model::{Block, ShellExecution, Thread};
+
+        let mut thread = Thread::new(1, 0);
+        thread.blocks.push(Block::Shell(ShellExecution {
+            id: 1,
+            command: "cargo test --lib".into(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            output: "ok\n".into(),
+            exit_code: Some(0),
+            running: false,
+            attached_to_agent: true,
+            consumed: false,
+            at: 100,
+        }));
+        thread.blocks.push(Block::Shell(ShellExecution {
+            id: 2,
+            command: "ignored".into(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            output: "old".into(),
+            exit_code: Some(1),
+            running: false,
+            attached_to_agent: true,
+            consumed: true,
+            at: 200,
+        }));
+        let formatted = super::Workspace::format_unconsumed_shell_outputs(&thread);
+        assert_eq!(
+            formatted,
+            "<shell_output command=\"cargo test --lib\" exit_code=\"0\">\nok\n</shell_output>"
+        );
+        thread.mark_shell_outputs_consumed();
+        assert!(super::Workspace::format_unconsumed_shell_outputs(&thread).is_empty());
+    }
+
+    #[test]
+    fn attach_pending_thread_context_preserves_and_consumes_atomically() {
+        use crate::model::{Block, ShellExecution, Thread};
+
+        let mut thread = Thread::new(1, 0);
+        thread.pending_fork_context = Some("fork summary".into());
+        thread.blocks.push(Block::Shell(ShellExecution {
+            id: 1,
+            command: "git status".into(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            output: "clean\n".into(),
+            exit_code: Some(0),
+            running: false,
+            attached_to_agent: true,
+            consumed: false,
+            at: 100,
+        }));
+
+        let combined = super::Workspace::attach_pending_thread_context(&mut thread, "fix bug".into());
+        assert!(combined.contains("fork summary"));
+        assert!(combined.contains("<shell_output command=\"git status\" exit_code=\"0\">\nclean\n</shell_output>"));
+        assert!(combined.ends_with("fix bug"));
+        assert!(thread.pending_fork_context.is_none());
+        assert!(thread.unconsumed_shell_outputs().is_empty());
+    }
+
+    #[test]
+    fn run_bounded_shell_command_cancels_compound_process_group_quickly() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancelled.clone();
+        let slot_trigger = child_slot.clone();
+
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if slot_trigger.lock().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let (output, exit_code) = super::run_bounded_shell_command(
+            "sleep 30; echo should-not-run",
+            std::path::Path::new("/tmp"),
+            &child_slot,
+            &cancelled,
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(exit_code.is_none());
+        assert!(output.contains("[stopped]"));
+        assert!(!output.contains("should-not-run"));
+    }
+}
+
+fn run_bounded_shell_command(
+    cmd: &str,
+    cwd: &std::path::Path,
+    child_slot: &std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (String, Option<i32>) {
+    const CAP: usize = 64 * 1024;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let mut cmd_builder = std::process::Command::new("sh");
+    cmd_builder
+        .arg("-lc")
+        .arg(cmd)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd_builder.process_group(0);
+    }
+    let spawned = cmd_builder.spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(err) => return (format!("Failed to start command: {err}"), None),
+    };
+    let stdout_rx = child.stdout.take().map(|r| spawn_pipe_reader(r, CAP));
+    let stderr_rx = child.stderr.take().map(|r| spawn_pipe_reader(r, CAP));
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    }
+
+    let started = std::time::Instant::now();
+    let mut exit_status = None;
+    let mut timed_out = false;
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(mut guard) = child_slot.lock()
+                && let Some(c) = guard.as_mut()
+            {
+                Workspace::kill_process_and_group(c);
+                let _ = c.wait();
+            }
+            break;
+        }
+        if let Ok(mut guard) = child_slot.lock()
+            && let Some(c) = guard.as_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            exit_status = Some(status);
+            break;
+        }
+        if started.elapsed() >= TIMEOUT {
+            timed_out = true;
+            if let Ok(mut guard) = child_slot.lock()
+                && let Some(c) = guard.as_mut()
+            {
+                Workspace::kill_process_and_group(c);
+                let _ = c.wait();
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = None;
+    }
+
+    let wait_timeout = std::time::Duration::from_millis(if timed_out
+        || cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        250
+    } else {
+        2000
+    });
+    let (out_bytes, out_trunc) = stdout_rx
+        .and_then(|rx| rx.recv_timeout(wait_timeout).ok())
+        .unwrap_or_default();
+    let (err_bytes, err_trunc) = stderr_rx
+        .and_then(|rx| rx.recv_timeout(wait_timeout).ok())
+        .unwrap_or_default();
+
+    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+    let err_str = String::from_utf8_lossy(&err_bytes);
+    if !err_str.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&err_str);
+    }
+    let mut truncated = out_trunc || err_trunc;
+    if combined.len() > CAP {
+        let mut end = CAP;
+        while !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
+        truncated = true;
+    }
+    if truncated {
+        combined.push_str("\n… (output truncated)");
+    }
+    if timed_out {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[command timed out after 30s]");
+    } else if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[stopped]");
+    }
+    let exit_code = if timed_out || cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        exit_status.and_then(|s| s.code())
+    };
+    (combined, exit_code)
+}
+
+fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let take = (cap - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        let _ = tx.send((buf, truncated));
+    });
+    rx
+}
+
+const MAX_FILE_MENTION_HISTORY: usize = 32;
+
+/// Retain at most the 32 most recent `FileMention` entries so long threads do
+/// not accumulate unbounded stale metadata across turns.
+fn prune_file_mentions(mentions: &mut Vec<FileMention>) {
+    if mentions.len() > MAX_FILE_MENTION_HISTORY {
+        let excess = mentions.len() - MAX_FILE_MENTION_HISTORY;
+        mentions.drain(..excess);
+    }
+}
+
+/// Whether two paths refer to the same folder, even across symlinks or spellings.
+pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(ca, cb)| ca == cb)
 }
 
 fn resolve_active_roots(
@@ -5572,6 +7365,18 @@ fn resolve_active_roots(
         .into_iter()
         .map(|root| worktrees.get(&root).cloned().unwrap_or(root))
         .collect()
+}
+
+/// Consume a pending handoff seed only when the target thread matches `thread_id`.
+fn take_matching_handoff_seed(
+    slot: &mut Option<(usize, String)>,
+    thread_id: usize,
+) -> Option<String> {
+    if slot.as_ref().is_some_and(|(id, _)| *id == thread_id) {
+        slot.take().map(|(_, digest)| digest)
+    } else {
+        None
+    }
 }
 
 /// How many choices a question offers the cursor; none for a typed answer.

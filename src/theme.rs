@@ -23,7 +23,21 @@ thread_local! {
         RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE));
     static DEFAULT_FONTS: std::cell::Cell<Option<(&'static str, &'static str)>> =
         const { std::cell::Cell::new(None) };
+    static MONOSPACE_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the Glass setting is on. It only takes effect in dark mode on macOS.
+    static GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// How much of the theme chrome covers the blurred desktop behind the window.
+const GLASS_WINDOW_ALPHA: f32 = 0.78;
+/// The main pane's extra tint over the window glass, so content reads clearly.
+const GLASS_PANE_ALPHA: f32 = 0.5;
+/// Cards such as the composer let a little glass through.
+const GLASS_CARD_ALPHA: f32 = 0.62;
+/// Frosted popovers and menus keep this much of their fill so the blur shows.
+const GLASS_POPOVER_ALPHA: f32 = 0.72;
+/// How far frosted surfaces blur what lies behind them, in logical pixels.
+const FROST_SIGMA: f32 = 24.;
 
 /// Resolve the default `(ui, mono)` font families for this machine, preferring
 /// Geist and Geist Mono when installed and falling back to system defaults.
@@ -85,6 +99,8 @@ pub struct Palette {
     pub fill_red: u32,
     /// Project colors for the rail, cycled per project.
     pub lanes: [u32; 8],
+    /// Optional cap on corner radii for crisp flat themes (e.g., `Some(4.0)` for OpenCode).
+    pub flat_radius: Option<f32>,
 }
 impl Global for Palette {}
 
@@ -134,6 +150,44 @@ impl Palette {
                     0xbd93f9, 0x8be9fd, 0x50fa7b, 0xffb86c, 0xff79c6, 0xf1fa8c, 0xff5555,
                     0xa48bf0,
                 ],
+                flat_radius: None,
+            },
+            ThemePreset::OpenCode => Self {
+                dark: true,
+                gradient: None,
+                code: 0xf1ece4,
+                background: 0x101010,
+                chrome: 0x151413,
+                panel: 0x1b1a18,
+                border: 0x2a2825,
+                row_border: 0x22201d,
+                text: 0xf1ece4,
+                muted: 0x9e988e,
+                quiet: 0x6f6a62,
+                blue: 0x7fb4ca,
+                green: 0x7ec699,
+                amber: 0xeab364,
+                orange: 0xe89860,
+                red: 0xe06c75,
+                selected: 0x2b2824,
+                hover: 0x23211e,
+                primary_text: 0x101010,
+                blue_tint: 0x1b272d,
+                green_tint: 0x1a2920,
+                amber_tint: 0x2c2418,
+                red_tint: 0x2e1c1e,
+                popover: 0x1c1b19,
+                scrim: 0x00000077,
+                popover_hover: 0x282623,
+                popover_border: 0x33302c,
+                fill_blue: 0x7fb4ca,
+                fill_amber: 0xeab364,
+                fill_red: 0xe06c75,
+                lanes: [
+                    0x7fb4ca, 0xeab364, 0x7ec699, 0xe89860, 0xd19a66, 0xc5a3ff, 0xe06c75,
+                    0x98c379,
+                ],
+                flat_radius: Some(4.0),
             },
             ThemePreset::Ink => Self {
                 dark: true,
@@ -170,6 +224,7 @@ impl Palette {
                     0x8db5a3, 0x9db8c9, 0x82c496, 0xd9ba78, 0xd99262, 0xb8a3c9, 0xd97575,
                     0xa4b58d,
                 ],
+                flat_radius: None,
             },
             ThemePreset::CatppuccinMocha => Self {
                 dark: true,
@@ -206,6 +261,7 @@ impl Palette {
                     0x89b4fa, 0xcba6f7, 0xa6e3a1, 0xfab387, 0xf38ba8, 0x94e2d5, 0xf9e2af,
                     0xb4befe,
                 ],
+                flat_radius: None,
             },
             ThemePreset::TokyoNight => Self {
                 dark: true,
@@ -242,6 +298,7 @@ impl Palette {
                     0x7aa2f7, 0xbb9af7, 0x9ece6a, 0xe0af68, 0xf7768e, 0x7dcfff, 0xff9e64,
                     0x73daca,
                 ],
+                flat_radius: None,
             },
             ThemePreset::GruvboxDark => Self {
                 dark: true,
@@ -278,6 +335,7 @@ impl Palette {
                     0x83a598, 0xd3869b, 0xb8bb26, 0xfabd2f, 0xfe8019, 0x8ec07c, 0xfb4934,
                     0xd79921,
                 ],
+                flat_radius: None,
             },
             ThemePreset::RosePine => Self {
                 dark: true,
@@ -314,6 +372,7 @@ impl Palette {
                     0x9ccfd8, 0xc4a7e7, 0x31748f, 0xf6c177, 0xebbcba, 0xeb6f92, 0xa8d5ba,
                     0x908caa,
                 ],
+                flat_radius: None,
             },
             ThemePreset::FlexokiDark => Self {
                 dark: true,
@@ -350,6 +409,7 @@ impl Palette {
                     0x4385be, 0x8b7ec8, 0x879a39, 0xd0a215, 0xda702c, 0x3aa99f, 0xd14d41,
                     0xce5d97,
                 ],
+                flat_radius: None,
             },
             ThemePreset::OneDark => Self {
                 dark: true,
@@ -386,6 +446,7 @@ impl Palette {
                     0x74ade8, 0xc678dd, 0x98c379, 0xe5c07b, 0xe06c75, 0x56b6c2, 0xd19a66,
                     0xa0a8f0,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Midnight => Self {
                 dark: true,
@@ -422,6 +483,7 @@ impl Palette {
                     0x8ab4f8, 0xc4b5fd, 0x86efac, 0xfbbf24, 0xf9a8d4, 0x67e8f9, 0xfca5a5,
                     0xa5b4fc,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Nord => Self {
                 dark: true,
@@ -458,6 +520,7 @@ impl Palette {
                     0x88c0d0, 0x81a1c1, 0xa3be8c, 0xebcb8b, 0xd08770, 0xb48ead, 0xbf616a,
                     0x8fbcbb,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Kanagawa => Self {
                 dark: true,
@@ -494,6 +557,7 @@ impl Palette {
                     0x7e9cd8, 0x957fb8, 0x98bb6c, 0xdca561, 0xffa066, 0x7aa89f, 0xe46876,
                     0x7fb4ca,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Aurora => Self {
                 dark: true,
@@ -534,6 +598,7 @@ impl Palette {
                     0x5eead4, 0x7dd3fc, 0x6ee7b7, 0xfcd34d, 0xa7f3d0, 0x38bdf8, 0xfca5a5,
                     0x99f6e4,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Dusk => Self {
                 dark: true,
@@ -574,6 +639,7 @@ impl Palette {
                     0xc4b5fd, 0xf472b6, 0x93c5fd, 0xfdba74, 0x86efac, 0xe879f9, 0xfde047,
                     0xa5b4fc,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Cosmos => Self {
                 dark: true,
@@ -614,6 +680,7 @@ impl Palette {
                     0x93c5fd, 0xfde68a, 0xc4b5fd, 0x6ee7b7, 0x7dd3fc, 0xf9a8d4, 0xfdba74,
                     0xa5b4fc,
                 ],
+                flat_radius: None,
             },
             ThemePreset::Ember => Self {
                 dark: true,
@@ -654,6 +721,7 @@ impl Palette {
                     0xfb923c, 0xfbbf24, 0xf87171, 0xfdba74, 0xa3e635, 0xfca5a5, 0xe879f9,
                     0xfde047,
                 ],
+                flat_radius: None,
             },
         }
     }
@@ -695,6 +763,7 @@ impl Palette {
                     0x2f6fde, 0x8a3fc7, 0x3b8a3e, 0xb07800, 0xc2414b, 0x1f8a99, 0xc0601a,
                     0x5b62c9,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::Paper => Self {
                 dark: false,
@@ -731,6 +800,7 @@ impl Palette {
                     0x295248, 0x45697a, 0x386b4a, 0x946b24, 0xb55e2d, 0x6b567a, 0xad3e3e,
                     0x5c6e3b,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::CatppuccinLatte => Self {
                 dark: false,
@@ -767,6 +837,7 @@ impl Palette {
                     0x1e66f5, 0x8839ef, 0x40a02b, 0xdf8e1d, 0xd20f39, 0x179299, 0xfe640b,
                     0x7287fd,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::GruvboxLight => Self {
                 dark: false,
@@ -803,6 +874,7 @@ impl Palette {
                     0x076678, 0x8f3f71, 0x79740e, 0xb57614, 0xaf3a03, 0x427b58, 0x9d0006,
                     0x458588,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::TokyoNightDay => Self {
                 dark: false,
@@ -839,6 +911,7 @@ impl Palette {
                     0x2e7de9, 0x7847bd, 0x587539, 0x8c6c3e, 0xd20065, 0x007197, 0xb15c00,
                     0x387068,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::RosePineDawn => Self {
                 dark: false,
@@ -875,6 +948,7 @@ impl Palette {
                     0x286983, 0x907aa9, 0x56949f, 0xea9d34, 0xd7827e, 0xb4637a, 0x6b8e78,
                     0x797593,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::FlexokiLight => Self {
                 dark: false,
@@ -911,6 +985,7 @@ impl Palette {
                     0x205ea6, 0x5e409d, 0x66800b, 0xad8301, 0xbc5215, 0x24837b, 0xaf3029,
                     0xa02f6f,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::OneLight => Self {
                 dark: false,
@@ -947,6 +1022,7 @@ impl Palette {
                     0x4078f2, 0xa626a4, 0x50a14f, 0xc18401, 0xe45649, 0x0184bc, 0x986801,
                     0x5c6bc0,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::NordLight => Self {
                 dark: false,
@@ -983,6 +1059,7 @@ impl Palette {
                     0x5e81ac, 0x88a1c4, 0x4c7a56, 0xa67428, 0xb85d3b, 0x8f6b94, 0xbf616a,
                     0x4f8a8b,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::MorningMist => Self {
                 dark: false,
@@ -1023,6 +1100,7 @@ impl Palette {
                     0x2563eb, 0x7c3aed, 0x0d9488, 0xd97706, 0xe11d48, 0x0284c7, 0x4f46e5,
                     0x15803d,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::Apricot => Self {
                 dark: false,
@@ -1063,6 +1141,7 @@ impl Palette {
                     0xc2410c, 0xd97706, 0x3f7a43, 0xbe123c, 0x9333ea, 0x0f766e, 0xea580c,
                     0x2563eb,
                 ],
+                flat_radius: None,
             },
             LightThemePreset::Matcha => Self {
                 dark: false,
@@ -1103,6 +1182,7 @@ impl Palette {
                     0x2f7d4c, 0x0d9488, 0x65a30d, 0xa16207, 0x2563eb, 0xc2410c, 0x7c3aed,
                     0x059669,
                 ],
+                flat_radius: None,
             },
         }
     }
@@ -1116,6 +1196,102 @@ impl Palette {
     }
     pub fn lane(&self, i: usize) -> u32 {
         self.lanes[i % self.lanes.len()]
+    }
+
+    pub const fn corner(self, normal: f32) -> f32 {
+        match self.flat_radius {
+            Some(cap) if normal > cap => cap,
+            _ => normal,
+        }
+    }
+
+    pub const fn is_opencode(self) -> bool {
+        self.flat_radius.is_some()
+    }
+
+    /// Whether surfaces paint translucent glass over the macOS window blur.
+    /// Light themes stay opaque, because glass reads muddy behind light chrome.
+    pub fn glass(&self) -> bool {
+        self.dark && glass_enabled()
+    }
+
+    /// The window's base fill: theme chrome, translucent when glass is on.
+    pub fn window_bg(&self) -> Hsla {
+        let chrome: Hsla = rgb(self.chrome).into();
+        if self.glass() { chrome.opacity(GLASS_WINDOW_ALPHA) } else { chrome }
+    }
+
+    /// Fill for chrome that sits directly on the window: title bar, rail,
+    /// sidebars, side panel and status bar. With glass on they are clear, so
+    /// the window glass shows through as one continuous sheet.
+    pub fn shell_bg(&self) -> Hsla {
+        if self.glass() { transparent_black() } else { rgb(self.chrome).into() }
+    }
+
+    /// The main pane's fill: `surface_bg`, laid thinly over the window glass.
+    pub fn pane_bg(&self) -> Background {
+        if !self.glass() {
+            return self.surface_bg();
+        }
+        let tint = |c: u32| Hsla::from(rgb(c)).opacity(GLASS_PANE_ALPHA);
+        match self.gradient {
+            Some(g) => linear_gradient(
+                g.angle,
+                linear_color_stop(tint(g.from), 0.),
+                linear_color_stop(tint(g.to), 1.),
+            ),
+            None => tint(self.background).into(),
+        }
+    }
+
+    /// The backdrop blur marker for frosted surfaces, when glass is on: a quad
+    /// with this border colour (and no border width) blurs what is drawn
+    /// beneath it. Chat: backdrop blur, adapted from Monocode (MIT).
+    pub fn frost(&self, window: &Window) -> Option<Hsla> {
+        self.glass()
+            .then(|| backdrop_blur_marker(FROST_SIGMA * window.scale_factor()))
+    }
+
+    /// Fill for popovers and menus: translucent over frosted glass when glass is on.
+    pub fn popover_bg(&self) -> Hsla {
+        let popover: Hsla = rgb(self.popover).into();
+        if self.glass() { popover.opacity(GLASS_POPOVER_ALPHA) } else { popover }
+    }
+
+    /// Fills `surface` with `fill`. With glass on, the fill tints a blur of what
+    /// is drawn behind the surface instead, like CSS `backdrop-filter`. The
+    /// glass is a first child, so call this before adding children; `radius`
+    /// must match the surface's corners. With glass off this is `.bg(fill)`.
+    pub fn frosted<E: Styled + ParentElement>(&self, surface: E, fill: Hsla, radius: Pixels) -> E {
+        if !self.glass() {
+            return surface.bg(fill);
+        }
+        let colors = *self;
+        surface.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    if let Some(marker) = colors.frost(window) {
+                        window.paint_quad(quad(
+                            bounds,
+                            radius,
+                            fill,
+                            px(0.),
+                            marker,
+                            BorderStyle::default(),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    /// Fill for raised cards on the main pane, such as the composer.
+    pub fn card_bg(&self) -> Hsla {
+        let panel: Hsla = rgb(self.panel).into();
+        if self.glass() { panel.opacity(GLASS_CARD_ALPHA) } else { panel }
     }
 
     /// Background brush for main surfaces: a linear gradient when the theme
@@ -1136,7 +1312,11 @@ pub fn palette(cx: &App) -> Palette {
     *cx.global::<Palette>()
 }
 pub fn ui_font() -> SharedString {
-    TYPOGRAPHY.with_borrow(|t| t.0.clone())
+    if is_monospace_ui() {
+        mono()
+    } else {
+        TYPOGRAPHY.with_borrow(|t| t.0.clone())
+    }
 }
 pub fn mono() -> SharedString {
     TYPOGRAPHY.with_borrow(|t| t.1.clone())
@@ -1170,9 +1350,50 @@ pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mon
     cx.refresh_windows();
 }
 
+/// Toggle monospace-first interface typography and redraw every window.
+pub fn set_monospace_ui(enabled: bool, cx: &mut App) {
+    MONOSPACE_UI.set(enabled);
+    Theme::global_mut(cx).font_family = ui_font();
+    cx.refresh_windows();
+}
+
+/// Whether monospace-first UI mode is currently active.
+pub fn is_monospace_ui() -> bool {
+    MONOSPACE_UI.get()
+}
+
+/// Whether the Glass setting is on and the platform can blur behind the window.
+pub fn glass_enabled() -> bool {
+    cfg!(target_os = "macos") && GLASS.get()
+}
+
+/// Record the Glass setting without redrawing. `set_theme` applies it.
+pub fn set_glass_pref(enabled: bool) {
+    GLASS.set(enabled);
+}
+
+/// Turn Glass on or off and redraw every window with it.
+pub fn set_glass(enabled: bool, window: &Window, cx: &mut App) {
+    GLASS.set(enabled);
+    apply(window.appearance(), cx);
+    sync_backdrop(window, cx);
+    cx.refresh_windows();
+}
+
+/// Ask macOS to blur the desktop behind the window when glass is on.
+/// Otherwise the window stays opaque, so nothing behind it needs drawing.
+fn sync_backdrop(window: &Window, cx: &App) {
+    window.set_background_appearance(if palette(cx).glass() {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
+}
+
 /// Read the actual window appearance on startup and whenever macOS changes it.
 pub fn sync(window: &mut Window, cx: &mut App) {
     apply(window.appearance(), cx);
+    sync_backdrop(window, cx);
     window.refresh();
 }
 
@@ -1197,6 +1418,7 @@ pub fn set_theme(
         light_preset,
     });
     apply(window.appearance(), cx);
+    sync_backdrop(window, cx);
     cx.refresh_windows();
 }
 
@@ -1230,10 +1452,17 @@ fn apply(system_appearance: WindowAppearance, cx: &mut App) {
     t.font_family = ui_font();
     t.mono_font_family = mono();
     t.mono_font_size = px(mono_size());
-    t.radius = px(8.);
-    t.radius_lg = px(12.);
+    if let Some(flat) = p.flat_radius {
+        t.radius = px(flat);
+        t.radius_lg = px(flat);
+    } else {
+        t.radius = px(8.);
+        t.radius_lg = px(12.);
+    }
     t.shadow = false;
-    t.background = c(p.background);
+    // GPUI Component's Root paints this under the whole window. With glass on
+    // it must be clear, or it hides the blur. Chat paints its own surfaces.
+    t.background = if p.glass() { transparent_black() } else { c(p.background) };
     t.foreground = c(p.text);
     t.border = c(p.border);
     t.input = c(p.border);
@@ -1255,7 +1484,7 @@ fn apply(system_appearance: WindowAppearance, cx: &mut App) {
     t.popover_foreground = c(p.text);
     t.ring = c(p.blue);
     t.link = c(p.blue);
-    t.title_bar = c(p.chrome);
+    t.title_bar = p.shell_bg();
     t.title_bar_border = c(p.border);
     t.list_active = c(p.selected);
     t.list_active_border = c(p.selected);
@@ -1267,7 +1496,12 @@ fn apply(system_appearance: WindowAppearance, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AppearanceMode, LightThemePreset, MONOSPACE_UI, Palette, ThemeConfig, ThemePreset, apply,
+        init, is_monospace_ui, mono, palette, resolve_appearance, set_monospace_ui, ui_font,
+    };
+    use gpui::{TestAppContext, WindowAppearance, px};
+    use gpui_component::Theme;
 
     #[::core::prelude::v1::test]
     fn dark_presets_have_distinct_shells() {
@@ -1354,5 +1588,165 @@ mod tests {
             resolve_appearance(WindowAppearance::Dark, AppearanceMode::System),
             WindowAppearance::Dark
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn opencode_palette_tokens_and_corner_preserve_existing_defaults() {
+        let dracula = Palette::dark(ThemePreset::DraculaSoft);
+        assert_eq!(dracula.flat_radius, None);
+        assert!(!dracula.is_opencode());
+        assert_eq!(dracula.corner(16.), 16.);
+        assert_eq!(dracula.corner(4.), 4.);
+
+        for &preset in &ThemePreset::ALL {
+            let p = Palette::dark(preset);
+            if preset == ThemePreset::OpenCode {
+                assert_eq!(p.flat_radius, Some(4.0));
+                assert!(p.is_opencode());
+            } else {
+                assert_eq!(p.flat_radius, None, "{preset:?} should have flat_radius: None");
+                assert!(!p.is_opencode());
+            }
+        }
+        for &preset in &LightThemePreset::ALL {
+            let p = Palette::light(preset);
+            assert_eq!(p.flat_radius, None, "{preset:?} should have flat_radius: None");
+            assert!(!p.is_opencode());
+        }
+
+        let opencode = Palette::dark(ThemePreset::OpenCode);
+        assert!(opencode.dark);
+        assert!(opencode.gradient.is_none());
+        assert_eq!(opencode.background, 0x101010);
+        assert_eq!(opencode.chrome, 0x151413);
+        assert_eq!(opencode.panel, 0x1b1a18);
+        assert_eq!(opencode.border, 0x2a2825);
+        assert_eq!(opencode.row_border, 0x22201d);
+        assert_eq!(opencode.text, 0xf1ece4);
+        assert_eq!(opencode.code, 0xf1ece4);
+        assert_eq!(opencode.muted, 0x9e988e);
+        assert_eq!(opencode.quiet, 0x6f6a62);
+        assert_eq!(opencode.selected, 0x2b2824);
+        assert_eq!(opencode.hover, 0x23211e);
+        assert_eq!(opencode.blue, 0x7fb4ca);
+        assert_eq!(opencode.green, 0x7ec699);
+        assert_eq!(opencode.amber, 0xeab364);
+        assert_eq!(opencode.orange, 0xe89860);
+        assert_eq!(opencode.red, 0xe06c75);
+        assert_eq!(opencode.primary_text, 0x101010);
+        assert_eq!(opencode.blue_tint, 0x1b272d);
+        assert_eq!(opencode.green_tint, 0x1a2920);
+        assert_eq!(opencode.amber_tint, 0x2c2418);
+        assert_eq!(opencode.red_tint, 0x2e1c1e);
+        assert_eq!(opencode.popover, 0x1c1b19);
+        assert_eq!(opencode.scrim, 0x00000077);
+        assert_eq!(opencode.popover_hover, 0x282623);
+        assert_eq!(opencode.popover_border, 0x33302c);
+        assert_eq!(opencode.fill_blue, 0x7fb4ca);
+        assert_eq!(opencode.fill_amber, 0xeab364);
+        assert_eq!(opencode.fill_red, 0xe06c75);
+        assert_eq!(
+            opencode.lanes,
+            [0x7fb4ca, 0xeab364, 0x7ec699, 0xe89860, 0xd19a66, 0xc5a3ff, 0xe06c75, 0x98c379]
+        );
+        assert_eq!(opencode.corner(18.), 4.0);
+        assert_eq!(opencode.corner(16.), 4.0);
+        assert_eq!(opencode.corner(4.), 4.0);
+        assert_eq!(opencode.corner(2.), 2.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn monospace_ui_toggle_switches_ui_font() {
+        let prev = is_monospace_ui();
+        MONOSPACE_UI.set(false);
+        assert!(!is_monospace_ui());
+        let sans = ui_font();
+        let code = mono();
+        assert_ne!(sans, code);
+
+        MONOSPACE_UI.set(true);
+        assert!(is_monospace_ui());
+        assert_eq!(ui_font(), code);
+
+        MONOSPACE_UI.set(prev);
+    }
+
+    #[gpui::test]
+    fn theme_apply_and_set_monospace_ui_update_gpui_theme(cx: &mut TestAppContext) {
+        let prev = is_monospace_ui();
+        MONOSPACE_UI.set(false);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx);
+
+            assert_eq!(palette(cx).flat_radius, None);
+            assert_eq!(Theme::global(cx).radius, px(8.));
+            assert_eq!(Theme::global(cx).radius_lg, px(12.));
+            assert_eq!(Theme::global(cx).font_family, ui_font());
+
+            cx.set_global(ThemeConfig {
+                mode: AppearanceMode::Dark,
+                dark_preset: ThemePreset::OpenCode,
+                light_preset: LightThemePreset::CrispLight,
+            });
+            apply(WindowAppearance::Dark, cx);
+            assert_eq!(palette(cx).flat_radius, Some(4.0));
+            assert_eq!(Theme::global(cx).radius, px(4.));
+            assert_eq!(Theme::global(cx).radius_lg, px(4.));
+
+            set_monospace_ui(true, cx);
+            assert!(is_monospace_ui());
+            assert_eq!(Theme::global(cx).font_family, mono());
+
+            set_monospace_ui(false, cx);
+            assert!(!is_monospace_ui());
+            assert_ne!(Theme::global(cx).font_family, mono());
+        });
+        MONOSPACE_UI.set(prev);
+    }
+}
+
+// Chat: backdrop blur, adapted from Monocode (MIT).
+#[cfg(test)]
+mod frost_tests {
+    use super::{FROST_SIGMA, GLASS, LightThemePreset, Palette, ThemePreset};
+    use gpui::{Hsla, backdrop_blur_marker, backdrop_blur_sigma, rgb};
+
+    #[::core::prelude::v1::test]
+    fn backdrop_marker_round_trips() {
+        for sigma in [1., FROST_SIGMA, FROST_SIGMA * 2., 300.] {
+            let marker = backdrop_blur_marker(sigma);
+            assert_eq!(marker.a, 0., "the marker never paints as a border");
+            let decoded = backdrop_blur_sigma(marker).expect("marker decodes");
+            assert!((decoded - sigma).abs() < 0.01, "{sigma} decoded as {decoded}");
+            // Element opacity only scales alpha, so faded popovers stay frosted.
+            assert!(backdrop_blur_sigma(marker.opacity(0.3)).is_some());
+        }
+        assert_eq!(backdrop_blur_sigma(backdrop_blur_marker(0.)), None);
+        assert_eq!(backdrop_blur_sigma(Hsla::default()), None);
+        assert_eq!(backdrop_blur_sigma(Hsla::from(rgb(0x343644))), None);
+        let mut painted = backdrop_blur_marker(FROST_SIGMA);
+        painted.a = 1.;
+        assert_eq!(backdrop_blur_sigma(painted), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn popover_fill_is_translucent_only_on_dark_glass() {
+        let prev = GLASS.get();
+        let dark = Palette::dark(ThemePreset::DraculaSoft);
+        let light = Palette::light(LightThemePreset::default());
+        let opaque: Hsla = rgb(dark.popover).into();
+
+        GLASS.set(false);
+        assert_eq!(dark.popover_bg(), opaque);
+        assert_eq!(light.popover_bg(), Hsla::from(rgb(light.popover)));
+
+        GLASS.set(true);
+        assert_eq!(light.popover_bg(), Hsla::from(rgb(light.popover)), "light stays opaque");
+        if cfg!(target_os = "macos") {
+            assert!((dark.popover_bg().a - 0.72).abs() < 1e-6);
+            assert_eq!(dark.card_bg().a, 0.62, "card glass alpha unchanged");
+        }
+        GLASS.set(prev);
     }
 }

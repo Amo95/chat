@@ -246,13 +246,15 @@ pub struct Stats {
     pub spend: Spend,
     pub projects_top: Vec<ProjectStat>,
     pub projects_rest: Option<ProjectStat>,
-    /// Output tokens by model, most first.
+    /// Total tokens by model, most first.
     pub models: Vec<(String, u64)>,
     /// (kind, calls, denied), most called first.
     pub tools: Vec<(String, u32, u32)>,
     /// The last 12 weeks, oldest first.
     pub weeks: Vec<Week>,
     pub cache: Tokens,
+    /// Percentage of `input + cache_read` served from the prompt cache.
+    pub cache_hit_pct: Option<f64>,
     pub bests: Bests,
 }
 
@@ -481,7 +483,7 @@ impl Stats {
         let (mut allowed, mut denied) = (0, 0);
         for t in &in_range {
             for (m, n) in &t.models {
-                *models.entry(model_name(m)).or_default() += n.output;
+                *models.entry(model_name(m)).or_default() += n.total();
             }
             for (kind, calls, d) in &t.tools {
                 let e = tools.entry(kind).or_default();
@@ -494,6 +496,10 @@ impl Stats {
         }
         let mut models: Vec<(String, u64)> = models.into_iter().filter(|(_, n)| *n > 0).collect();
         models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let cache_hit_pct = {
+            let total_input = cache.input + cache.cache_read;
+            (total_input > 0).then(|| cache.cache_read as f64 / total_input as f64 * 100.0)
+        };
         let mut tools: Vec<(String, u32, u32)> = tools.into_iter().map(|(k, (c, d))| (k.to_string(), c, d)).collect();
         tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -573,6 +579,7 @@ impl Stats {
             tools,
             weeks,
             cache,
+            cache_hit_pct,
             bests,
         }
     }
@@ -734,5 +741,46 @@ mod tests {
         assert_eq!(month.unit, Unit::Tokens, "the month only has counted turns");
         assert_eq!(month.prior_tokens, None, "the month before has turns without tokens: no fair comparison");
         assert_eq!(Stats::compute(&history, Range::Week, now).prior_tokens, Some(0));
+    }
+
+    #[test]
+    fn ranks_models_by_total_tokens_and_computes_cache_hit_pct() {
+        let now = Local.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).single().unwrap();
+        let sonnet = Tokens { input: 100, output: 1_000, cache_read: 0, cache_write: 0 };
+        let opus = Tokens { input: 200, output: 500, cache_read: 9_000, cache_write: 300 };
+        let mut total = Tokens::default();
+        total.add(&sonnet);
+        total.add(&opus);
+        let history = History {
+            turns: vec![Turn {
+                thread: Some(1),
+                project: "/a/chat".into(),
+                started_at: at(2026, 11, 22, 10),
+                ended_at: at(2026, 11, 22, 10) + 60_000,
+                tokens: total,
+                models: vec![
+                    ("claude-sonnet-4-5".into(), sonnet),
+                    ("claude-opus-5-5".into(), opus),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let s = Stats::compute(&history, Range::Week, now);
+        assert_eq!(
+            s.models,
+            vec![
+                ("Opus 5.5".to_string(), 10_000),
+                ("Sonnet 4.5".to_string(), 1_100),
+            ],
+            "models must be ranked by total tokens, not output alone"
+        );
+        // input = 300, cache_read = 9_000 => 9_000 / 9_300 * 100
+        let hit = s.cache_hit_pct.expect("cache_hit_pct should be Some");
+        assert!((hit - (9_000.0 / 9_300.0 * 100.0)).abs() < 1e-9);
+
+        let empty = Stats::compute(&History::default(), Range::All, now);
+        assert_eq!(empty.cache_hit_pct, None);
     }
 }

@@ -9,6 +9,16 @@ use std::{
     rc::Rc,
 };
 
+const TRANSCRIPT_OVERDRAW: Pixels = px(480.);
+pub(super) const LEADING_PREMEASURE_ROWS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowMeasure {
+    Stub,
+    Queued,
+    Measured,
+}
+
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(super) struct TranscriptRenderProbe {
@@ -26,16 +36,18 @@ pub(super) struct TranscriptScroll {
     thread: Cell<Option<usize>>,
     measured_geometry: Cell<Option<(Pixels, Pixels)>>,
     initial_measurement_rows: Rc<Cell<usize>>,
+    row_measure: Rc<RefCell<Vec<RowMeasure>>>,
 }
 
 impl TranscriptScroll {
     pub(super) fn new() -> Self {
         Self {
-            state: RefCell::new(ListState::new(0, ListAlignment::Top, px(320.)).measure_all()),
+            state: RefCell::new(ListState::new(0, ListAlignment::Top, TRANSCRIPT_OVERDRAW).measure_all()),
             rows: Cell::new(0),
             thread: Cell::new(None),
             measured_geometry: Cell::new(None),
             initial_measurement_rows: Rc::new(Cell::new(0)),
+            row_measure: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -51,6 +63,61 @@ impl TranscriptScroll {
         self.initial_measurement_rows.clone()
     }
 
+    pub(super) fn mark_measured(&self, index: usize) {
+        if let Some(slot) = self.row_measure.borrow_mut().get_mut(index) {
+            *slot = RowMeasure::Measured;
+        }
+    }
+
+    pub(super) fn has_stub_rows_above(&self, lookahead: usize) -> bool {
+        if self.initial_measurement_rows.get() > 0 {
+            return false;
+        }
+        let first = self.first_visible_row();
+        if first == 0 {
+            return false;
+        }
+        let start = first.saturating_sub(lookahead);
+        let measure = self.row_measure.borrow();
+        (start..first).any(|ix| measure.get(ix) == Some(&RowMeasure::Stub))
+    }
+
+    /// Clear `Stub` estimates for rows just above the viewport so GPUI's
+    /// leading overdraw measures their real heights before scrolling up into
+    /// them. Keeps distant stubs intact for scrollbar sizing and fast jumps.
+    pub(super) fn prepare_leading_overdraw(&self, lookahead: usize) {
+        if self.initial_measurement_rows.get() > 0 {
+            return;
+        }
+        let first = self.first_visible_row();
+        if first == 0 {
+            return;
+        }
+        let start = first.saturating_sub(lookahead);
+        let mut measure = self.row_measure.borrow_mut();
+        let mut run_start = None;
+        for ix in start..first {
+            let is_stub = measure.get(ix) == Some(&RowMeasure::Stub);
+            match (is_stub, run_start) {
+                (true, None) => run_start = Some(ix),
+                (false, Some(s)) => {
+                    self.state.borrow().splice(s..ix, ix - s);
+                    for slot in &mut measure[s..ix] {
+                        *slot = RowMeasure::Queued;
+                    }
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = run_start {
+            self.state.borrow().splice(s..first, first - s);
+            for slot in &mut measure[s..first] {
+                *slot = RowMeasure::Queued;
+            }
+        }
+    }
+
     /// Start a different thread with fresh measurements. A same-thread append
     /// keeps already measured rows and therefore preserves the reading anchor.
     pub(super) fn sync_thread(&self, thread: usize, rows: usize) -> bool {
@@ -64,25 +131,36 @@ impl TranscriptScroll {
 
     pub(super) fn sync_rows(&self, rows: usize, changed: std::ops::Range<usize>) {
         let old_rows = self.rows.get();
-        if rows != old_rows {
+        let inserted = if rows != old_rows {
             let removed = changed.end.saturating_sub(changed.start);
             let retained = old_rows.saturating_sub(removed);
-            self.state
-                .borrow()
-                .splice(changed, rows.saturating_sub(retained));
+            let count = rows.saturating_sub(retained);
+            self.state.borrow().splice(changed.clone(), count);
             self.rows.set(rows);
+            Some(count)
         } else if changed.start != changed.end {
-            self.state
-                .borrow()
-                .splice(changed.clone(), changed.end - changed.start);
+            let count = changed.end - changed.start;
+            self.state.borrow().splice(changed.clone(), count);
+            Some(count)
+        } else {
+            None
+        };
+        if let Some(count) = inserted {
+            let mut measure = self.row_measure.borrow_mut();
+            let start = changed.start.min(measure.len());
+            let end = changed.end.min(measure.len());
+            measure.splice(start..end, std::iter::repeat_n(RowMeasure::Queued, count));
+            measure.resize(rows, RowMeasure::Queued);
         }
     }
 
     pub(super) fn reset_and_measure(&self, rows: usize) {
         let anchor = self.state().logical_scroll_top();
-        *self.state.borrow_mut() = ListState::new(rows, ListAlignment::Top, px(320.)).measure_all();
+        *self.state.borrow_mut() =
+            ListState::new(rows, ListAlignment::Top, TRANSCRIPT_OVERDRAW).measure_all();
         self.rows.set(rows);
         self.initial_measurement_rows.set(rows);
+        *self.row_measure.borrow_mut() = vec![RowMeasure::Stub; rows];
         self.state().scroll_to(anchor);
     }
 

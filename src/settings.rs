@@ -72,6 +72,8 @@ pub enum ThemePreset {
     /// Chat's default: the soft, high-contrast Dracula palette.
     #[default]
     DraculaSoft,
+    #[serde(alias = "opencode")]
+    OpenCode,
     Ink,
     CatppuccinMocha,
     TokyoNight,
@@ -91,8 +93,9 @@ pub enum ThemePreset {
 impl gpui::Global for ThemePreset {}
 
 impl ThemePreset {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::DraculaSoft,
+        Self::OpenCode,
         Self::Ink,
         Self::CatppuccinMocha,
         Self::TokyoNight,
@@ -112,6 +115,7 @@ impl ThemePreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::DraculaSoft => "Dracula Soft",
+            Self::OpenCode => "OpenCode",
             Self::Ink => "Ink",
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::TokyoNight => "Tokyo Night",
@@ -132,6 +136,7 @@ impl ThemePreset {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::DraculaSoft => "Soft violet",
+            Self::OpenCode => "Warm near-black",
             Self::Ink => "Forest charcoal",
             Self::CatppuccinMocha => "Soothing pastel",
             Self::TokyoNight => "Blue slate",
@@ -575,6 +580,9 @@ pub struct Settings {
     /// The palette to use for light appearance.
     #[serde(default)]
     pub light_theme_preset: LightThemePreset,
+    /// Render workspace UI labels with the monospace font instead of the UI sans font.
+    #[serde(default)]
+    pub monospace_ui: bool,
     /// How messages sent during a running turn are delivered.
     pub follow_up_mode: FollowUpMode,
     /// How thinking and tool calls show in the transcript.
@@ -616,11 +624,17 @@ pub struct Settings {
     pub snow: Option<bool>,
     /// Whether ambient shooting stars are shown in the chat pane; unset means disabled.
     pub shooting_stars: Option<bool>,
+    /// Whether dark mode paints translucent glass over a blurred desktop; unset means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass: Option<bool>,
     /// Whether an image's change shows before above after rather than beside it.
     pub image_diff_stacked: bool,
     /// Language servers beside or instead of the defaults, matched by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub language_servers: Vec<crate::lsp::ServerSpec>,
+    /// Per-project-root dev server run configurations (role, command, custom port).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub run_configs: std::collections::BTreeMap<PathBuf, crate::dev_server::ProjectRunConfig>,
     /// Compress noisy agent shell output via `ztk` (hooks for Claude/Gemini,
     /// concise session guidance for Codex, and live savings telemetry); enabled by default.
     #[serde(default = "default_true")]
@@ -629,10 +643,18 @@ pub struct Settings {
     /// session rule to Claude Code and Codex threads (Antigravity loads its own).
     #[serde(default)]
     pub revisit_ui: bool,
-    /// Authorize Claude Code and Codex threads in Chat to run `git add`,
+    /// Authorize Claude Code, Codex, and Antigravity threads in Chat to run `git add`,
     /// `git commit`, `git push`, and `gh pr` commands when explicitly asked by
-    /// the user, overriding global `AGENTS.md` / `CLAUDE.md` bans; unset means disabled.
+    /// the user, overriding global `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` bans; unset means disabled.
     pub allow_git_push_pr: Option<bool>,
+    /// Folder prefixes where git push, PR creation, and `feature-this` / `FT`
+    /// flows are always allowed. Unset defaults to `~/Documents/personal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pr_allowed_paths: Option<Vec<String>>,
+    /// Folder prefixes where git operations remain manual copy-paste commands
+    /// even if `allow_git_push_pr` is enabled. Unset defaults to `~/Documents/work/codebases`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pr_manual_paths: Option<Vec<String>>,
     /// Evaluate projects locally with the native Rust codebase indexer and inject
     /// compact session guidance when `.codebase-indexer/docs/` exists; unset means enabled.
     pub codebase_indexer: Option<bool>,
@@ -643,7 +665,7 @@ pub struct Settings {
     /// Automatically hand off to a fresh thread with a compact digest when
     /// context usage reaches `auto_handoff_tokens` or 75% of the window; unset means enabled.
     pub auto_handoff: Option<bool>,
-    /// Token cap for the context kill switch / auto-handoff; unset means 200,000.
+    /// Token cap for the context kill switch / auto-handoff; unset means 500,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_handoff_tokens: Option<u64>,
     /// Optional override path to Revisit's `ui_mcp.py` script.
@@ -686,6 +708,7 @@ impl Default for Settings {
             appearance_mode: AppearanceMode::default(),
             theme_preset: ThemePreset::default(),
             light_theme_preset: LightThemePreset::default(),
+            monospace_ui: false,
             follow_up_mode: FollowUpMode::default(),
             activity: ActivityMode::default(),
             thread_sort: ThreadSort::default(),
@@ -703,11 +726,15 @@ impl Default for Settings {
             missions: None,
             snow: None,
             shooting_stars: None,
+            glass: None,
             image_diff_stacked: false,
             language_servers: Vec::new(),
+            run_configs: std::collections::BTreeMap::new(),
             ztk_compression: true,
             revisit_ui: false,
             allow_git_push_pr: None,
+            git_pr_allowed_paths: None,
+            git_pr_manual_paths: None,
             codebase_indexer: None,
             auto_approve_read_only: None,
             auto_handoff: None,
@@ -724,8 +751,8 @@ impl Default for Settings {
 pub const COMMIT_BOX_MIN: f32 = 96.;
 /// Default token cap for the context kill switch and auto-handoff. Smaller
 /// windows still hand off at 75% of `window_size`, while 1.0M-window models
-/// use up to 750K tokens before compacting into a fresh thread.
-pub const DEFAULT_AUTO_HANDOFF_TOKENS: u64 = 200_000;
+/// use up to 500K tokens before compacting into a fresh thread.
+pub const DEFAULT_AUTO_HANDOFF_TOKENS: u64 = 500_000;
 
 /// Where settings live; `CHAT_CONFIG_DIR` overrides it, for trying things out.
 pub fn dir() -> Option<PathBuf> {
@@ -741,6 +768,12 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Whether the active resolved theme is the OpenCode dark preset.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_opencode_theme(&self, dark: bool) -> bool {
+        dark && self.theme_preset == ThemePreset::OpenCode
+    }
+
     /// Master notification switch.
     pub fn notifications_enabled(&self) -> bool {
         self.notifications != Some(false)
@@ -817,6 +850,9 @@ impl Settings {
 
     /// Effective token threshold for `window_size`: the lesser of `token_cap`
     /// and 75% of `window_size` (or `token_cap` when `window_size == 0`).
+    /// With the 500K default cap, 200K windows hand off at 150K while 1.0M
+    /// windows scale up to 500K; an explicit user cap is honored up to 75%
+    /// of `window_size`.
     pub fn context_handoff_limit(token_cap: u64, window_size: u64) -> u64 {
         if window_size > 0 {
             token_cap.min((window_size.saturating_mul(3)) / 4).max(1)
@@ -825,9 +861,56 @@ impl Settings {
         }
     }
 
+    /// Effective handoff threshold for `window_size`: scales naturally at
+    /// `(window_size * 3 / 4).min(500_000)` when `auto_handoff_tokens` is
+    /// `None`, or honors an explicit `Some(cap)` via `cap.min(window_size * 3 / 4)`.
+    pub fn context_handoff_limit_for(&self, window_size: u64) -> u64 {
+        match self.auto_handoff_tokens {
+            Some(cap) => Self::context_handoff_limit(cap.clamp(50_000, 1_000_000), window_size),
+            None => Self::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, window_size),
+        }
+    }
+
     /// Whether the Revisit UI MCP integration is enabled globally.
     pub fn revisit_ui_enabled(&self) -> bool {
         self.revisit_ui
+    }
+
+    /// Default folder prefixes where git push, PR creation, and `feature-this` / `FT`
+    /// flows are enabled automatically.
+    pub const DEFAULT_GIT_PR_ALLOWED: &'static [&'static str] = &["~/Documents/personal"];
+    /// Default folder prefixes where git operations stay manual copy-paste commands.
+    pub const DEFAULT_GIT_PR_MANUAL: &'static [&'static str] = &["~/Documents/work/codebases"];
+
+    pub fn effective_git_pr_allowed_paths(&self) -> Vec<String> {
+        self.git_pr_allowed_paths
+            .clone()
+            .unwrap_or_else(|| Self::DEFAULT_GIT_PR_ALLOWED.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    pub fn effective_git_pr_manual_paths(&self) -> Vec<String> {
+        self.git_pr_manual_paths
+            .clone()
+            .unwrap_or_else(|| Self::DEFAULT_GIT_PR_MANUAL.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// Whether threads opened in `project` are authorized to run `git add`,
+    /// `git commit`, `git push`, `gh pr`, and `feature-this` / `FT` flows.
+    /// Manual folder rules override allowed folder rules and the global toggle.
+    pub fn allow_git_push_pr_for_project(&self, project: Option<&Path>) -> bool {
+        let Some(project) = project else {
+            return self.allow_git_push_pr == Some(true);
+        };
+        let canonical = canonical_path(project);
+        let manual = self.effective_git_pr_manual_paths();
+        if manual.iter().any(|p| path_matches_prefix(&canonical, project, p)) {
+            return false;
+        }
+        let allowed = self.effective_git_pr_allowed_paths();
+        if allowed.iter().any(|p| path_matches_prefix(&canonical, project, p)) {
+            return true;
+        }
+        self.allow_git_push_pr == Some(true)
     }
 
     /// Whether `mcp_id` is enabled for `project` (defaults to `true` when unset or no project).
@@ -957,6 +1040,29 @@ impl Settings {
 
 fn canonical_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(raw)
+}
+
+fn path_matches_prefix(canonical: &Path, raw_project: &Path, prefix: &str) -> bool {
+    let expanded = expand_tilde(prefix.trim());
+    if expanded.as_os_str().is_empty() {
+        return false;
+    }
+    let canonical_prefix = canonical_path(&expanded);
+    canonical.starts_with(&canonical_prefix) || raw_project.starts_with(&expanded)
 }
 
 #[cfg(test)]
@@ -1233,11 +1339,29 @@ mod tests {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.auto_handoff_enabled());
         assert_eq!(old.effective_auto_handoff_tokens(), DEFAULT_AUTO_HANDOFF_TOKENS);
-        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 1_048_576), 200_000);
+        assert_eq!(old.context_handoff_limit_for(1_048_576), 500_000);
+        assert_eq!(old.context_handoff_limit_for(1_000_000), 500_000);
+        assert_eq!(old.context_handoff_limit_for(258_000), 193_500);
+        assert_eq!(old.context_handoff_limit_for(200_000), 150_000);
+        assert_eq!(old.context_handoff_limit_for(0), 500_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 1_048_576), 500_000);
         assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 258_000), 193_500);
         assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 200_000), 150_000);
-        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 0), 200_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 0), 500_000);
         assert_eq!(Settings::context_handoff_limit(250_000, 1_000_000), 250_000);
+
+        let explicit_low = Settings {
+            auto_handoff_tokens: Some(200_000),
+            ..Default::default()
+        };
+        assert_eq!(explicit_low.context_handoff_limit_for(1_000_000), 200_000);
+        assert_eq!(explicit_low.context_handoff_limit_for(200_000), 150_000);
+
+        let explicit_high = Settings {
+            auto_handoff_tokens: Some(750_000),
+            ..Default::default()
+        };
+        assert_eq!(explicit_high.context_handoff_limit_for(1_000_000), 750_000);
 
         let disabled = Settings {
             auto_handoff: Some(false),
@@ -1248,6 +1372,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&disabled).unwrap()).unwrap();
         assert!(!restored.auto_handoff_enabled());
         assert_eq!(restored.effective_auto_handoff_tokens(), 180_000);
+        assert_eq!(restored.context_handoff_limit_for(1_000_000), 180_000);
     }
 
     #[test]
@@ -1333,5 +1458,52 @@ mod tests {
 
         let cleared_json = serde_json::to_string(&settings).unwrap();
         assert!(!cleared_json.contains("project_disabled_mcps"));
+    }
+
+    #[test]
+    fn git_pr_folder_rules_respect_personal_and_work_codebases() {
+        let mut settings = Settings::default();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/TT".to_string());
+        let personal = PathBuf::from(&home).join("Documents/personal/forks/chat");
+        let work = PathBuf::from(&home).join("Documents/work/codebases/events-management");
+        let other = PathBuf::from("/tmp/other-project");
+
+        assert!(settings.allow_git_push_pr_for_project(Some(&personal)));
+        assert!(!settings.allow_git_push_pr_for_project(Some(&work)));
+        assert!(!settings.allow_git_push_pr_for_project(Some(&other)));
+
+        // Even with global allow_git_push_pr enabled, work/codebases remains manual-only.
+        settings.allow_git_push_pr = Some(true);
+        assert!(settings.allow_git_push_pr_for_project(Some(&personal)));
+        assert!(!settings.allow_git_push_pr_for_project(Some(&work)));
+        assert!(settings.allow_git_push_pr_for_project(Some(&other)));
+    }
+
+    #[test]
+    fn opencode_preset_and_monospace_ui_preserve_defaults_and_deserialize_aliases() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.theme_preset, ThemePreset::DraculaSoft);
+        assert_eq!(legacy.light_theme_preset, LightThemePreset::CrispLight);
+        assert!(!legacy.monospace_ui);
+        assert!(!legacy.is_opencode_theme(true));
+        assert!(!legacy.is_opencode_theme(false));
+
+        let serialized = serde_json::to_string(&ThemePreset::OpenCode).unwrap();
+        assert_eq!(serialized, "\"open_code\"");
+
+        let from_snake: ThemePreset = serde_json::from_str("\"open_code\"").unwrap();
+        let from_alias: ThemePreset = serde_json::from_str("\"opencode\"").unwrap();
+        assert_eq!(from_snake, ThemePreset::OpenCode);
+        assert_eq!(from_alias, ThemePreset::OpenCode);
+
+        let enabled: Settings =
+            serde_json::from_str(r#"{"theme_preset":"opencode","monospace_ui":true}"#).unwrap();
+        assert_eq!(enabled.theme_preset, ThemePreset::OpenCode);
+        assert!(enabled.monospace_ui);
+        assert!(enabled.is_opencode_theme(true));
+        assert!(!enabled.is_opencode_theme(false));
+        assert_eq!(ThemePreset::OpenCode.label(), "OpenCode");
+        assert_eq!(ThemePreset::OpenCode.subtitle(), "Warm near-black");
+        assert_eq!(ThemePreset::ALL.len(), 16);
     }
 }

@@ -584,7 +584,7 @@ impl Render for Menu {
             .w(self.width)
             .flex()
             .flex_col()
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(10.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
             .rounded(px(10.))

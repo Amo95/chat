@@ -1064,6 +1064,14 @@ impl Workspace {
                 Block::SignIn { agent, .. } => json!({"kind": "notice", "index": index, "text": format!("{agent} needs you to sign in on the Mac.")}),
                 Block::TurnEnded { at, worked_ms } => json!({"kind": "ended", "index": index, "at": at, "worked_ms": worked_ms}),
                 Block::Handoff { from, to, .. } => json!({"kind": "notice", "index": index, "text": format!("Handed off from {from} to {to}.")}),
+                Block::Shell(s) => json!({
+                    "kind": "shell",
+                    "index": index,
+                    "command": s.command,
+                    "output": tail(&s.output, MAX_OUTPUT),
+                    "exit_code": s.exit_code,
+                    "running": s.running,
+                }),
             });
         }
         json!({
@@ -1244,7 +1252,7 @@ impl Workspace {
             .occlude()
             .w(px(WIDTH))
             .p(px(6.))
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(10.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
             .rounded(px(10.))

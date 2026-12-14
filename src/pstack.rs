@@ -92,15 +92,17 @@ impl PStackRun {
     }
 
     /// Build the next prompt for the current `RunPhase`, or `None` for terminal phases.
-    pub fn next_prompt(&self, root: Option<&Path>, context_pack: Option<&str>) -> Option<String> {
+    ///
+    /// Sessions already receive project priming (`codebase_index` guidance or
+    /// `ContextPack`) in their system prompt, so `_context_pack` is not
+    /// re-embedded into user prompts; only phase-specific targeted context is kept.
+    pub fn next_prompt(&self, root: Option<&Path>, _context_pack: Option<&str>) -> Option<String> {
         let task_hint = self.plan.as_ref().map(|p| p.objective.as_str());
         match self.phase {
-            RunPhase::Plan => {
-                Some(PStackPhase::Plan.prompt_for_project(root, context_pack, task_hint))
-            }
+            RunPhase::Plan => Some(PStackPhase::Plan.prompt_for_project(root, None, task_hint)),
             RunPhase::Patch => {
                 let extra = self.plan.as_ref().map(format_plan_summary);
-                Some(PStackPhase::Patch.prompt_with_extra(context_pack, extra.as_deref()))
+                Some(PStackPhase::Patch.prompt_with_extra(None, extra.as_deref()))
             }
             RunPhase::Prove => {
                 let extra = self
@@ -108,21 +110,18 @@ impl PStackRun {
                     .as_ref()
                     .and_then(|p| p.verification_cmd.as_deref())
                     .map(|cmd| format!("Verification command: {cmd}"));
-                Some(PStackPhase::Prove.prompt_with_extra(context_pack, extra.as_deref()))
+                Some(PStackPhase::Prove.prompt_with_extra(None, extra.as_deref()))
             }
-            RunPhase::Repair => Some(self.repair_prompt(context_pack)),
+            RunPhase::Repair => Some(self.repair_prompt()),
             RunPhase::Polish => {
-                Some(PStackPhase::Polish.prompt_for_project(root, context_pack, task_hint))
+                Some(PStackPhase::Polish.prompt_for_project(root, None, task_hint))
             }
             RunPhase::Completed | RunPhase::Failed => None,
         }
     }
 
-    fn repair_prompt(&self, context_pack: Option<&str>) -> String {
+    fn repair_prompt(&self) -> String {
         let mut sections = Vec::new();
-        if let Some(pack) = context_pack.map(str::trim).filter(|s| !s.is_empty()) {
-            sections.push(format!("Project context:\n{pack}"));
-        }
         let attempt = self.repair_attempt;
         let max_attempts = self.max_repair_attempts;
         if let Some(prove) = &self.last_prove {
@@ -384,7 +383,8 @@ impl PStackPhase {
 
     /// Build a phase prompt for `root`, automatically attaching ranked context
     /// for `Plan` (when `task_hint` is non-empty) or an L2 git diff summary for
-    /// `Polish`.
+    /// `Polish`. When `root` is `Some(_)`, the session's system prompt already
+    /// receives project priming, so `context_pack` is omitted to avoid duplication.
     pub fn prompt_for_project(
         self,
         root: Option<&std::path::Path>,
@@ -401,7 +401,8 @@ impl PStackPhase {
             }
             _ => None,
         };
-        let prompt = self.prompt_with_extra(context_pack, extra.as_deref());
+        let effective_pack = if root.is_some() { None } else { context_pack };
+        let prompt = self.prompt_with_extra(effective_pack, extra.as_deref());
         match task {
             Some(task) => format!("Task:\n{task}\n\n{prompt}"),
             None => prompt,
@@ -670,15 +671,80 @@ Here is the exploration plan:
             diagnostics: (3, 1),
             output_tail: "mismatched types at src/pstack.rs:42".into(),
         });
+        let large_pack = "PROJECT_PACK_HEADER\n".to_string() + &"a".repeat(3200);
         let prompt = run
-            .next_prompt(None, Some("Project: chat"))
+            .next_prompt(None, Some(&large_pack))
             .expect("Repair should produce a prompt");
-        assert!(prompt.contains("Project context:\nProject: chat"));
+        assert!(!prompt.contains("Project context:"));
+        assert!(!prompt.contains("PROJECT_PACK_HEADER"));
         assert!(prompt.contains("Repair attempt 1/2"));
         assert!(prompt.contains("3 error(s), 1 warning(s)"));
         assert!(prompt.contains("mismatched types at src/pstack.rs:42"));
 
         run.phase = super::RunPhase::Completed;
         assert!(run.next_prompt(None, None).is_none());
+    }
+
+    #[test]
+    fn pstack_prompts_omit_full_context_pack_when_project_primed() {
+        let large_pack = format!("PACK_MARKER\n{}", "summary ".repeat(400));
+        assert!(large_pack.len() >= 3200);
+
+        let dir = std::env::temp_dir().join("chat_pstack_compact_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn compact_target() -> usize { 42 }\n",
+        )
+        .unwrap();
+
+        let mut run = super::PStackRun::new(2);
+        run.plan = Some(super::PlanSpec {
+            objective: "compact_target".into(),
+            target_files: vec![super::PathBuf::from("src/lib.rs")],
+            acceptance_criteria: vec!["Tests pass".into()],
+            verification_cmd: Some("cargo test pstack".into()),
+        });
+
+        for phase in [
+            super::RunPhase::Plan,
+            super::RunPhase::Patch,
+            super::RunPhase::Prove,
+            super::RunPhase::Repair,
+            super::RunPhase::Polish,
+        ] {
+            run.phase = phase;
+            let prompt = run
+                .next_prompt(Some(&dir), Some(&large_pack))
+                .expect("non-terminal phase should build prompt");
+            assert!(
+                !prompt.contains("Project context:") && !prompt.contains("PACK_MARKER"),
+                "{phase:?} must not embed full ContextPack"
+            );
+            assert!(
+                prompt.len() < large_pack.len(),
+                "{phase:?} prompt should remain compact (got {} bytes)",
+                prompt.len()
+            );
+        }
+
+        let plan_for_project = PStackPhase::Plan.prompt_for_project(
+            Some(&dir),
+            Some(&large_pack),
+            Some("compact_target"),
+        );
+        assert!(!plan_for_project.contains("Project context:"));
+        assert!(!plan_for_project.contains("PACK_MARKER"));
+        assert!(plan_for_project.contains("Ranked codebase context:"));
+        assert!(plan_for_project.contains("src/lib.rs"));
+
+        let polish_for_project =
+            PStackPhase::Polish.prompt_for_project(Some(&dir), Some(&large_pack), None);
+        assert!(!polish_for_project.contains("Project context:"));
+        assert!(!polish_for_project.contains("PACK_MARKER"));
+        assert!(polish_for_project.contains("fresh-context read-only review"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

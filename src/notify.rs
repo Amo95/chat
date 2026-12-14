@@ -31,21 +31,25 @@ pub fn post(thread: usize, kind: NotificationKind, title: &str, subtitle: &str, 
     let _ = (thread, kind, title, subtitle, body);
 }
 
-/// Play a discrete macOS system sound cue (`NSSound`), independent of whether
-/// the process is running inside a signed `.app` bundle.
+/// Play a discrete notification audio cue (`NSSound`), either an embedded studio
+/// WAV chime or a macOS system sound, independent of whether the process is
+/// running inside a signed `.app` bundle.
 pub fn play_sound(sound: NotificationSound) {
-    let Some(name) = sound.system_name() else {
+    if sound == NotificationSound::None {
         return;
-    };
-    #[cfg(all(target_os = "macos", not(test)))]
-    mac::play_sound(name);
-    #[cfg(test)]
-    {
-        let _ = name;
-        test_log::record_sound(sound);
     }
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if let Some(wav) = sound.embedded_wav() {
+            mac::play_wav(wav);
+        } else if let Some(name) = sound.system_name() {
+            mac::play_sound(name);
+        }
+    }
+    #[cfg(test)]
+    test_log::record_sound(sound);
     #[cfg(all(not(target_os = "macos"), not(test)))]
-    let _ = name;
+    let _ = sound;
 }
 
 #[cfg(test)]
@@ -292,6 +296,55 @@ mod mac {
         }
     }
 
+    pub fn play_wav(bytes: &'static [u8]) {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+
+        static CACHED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        let Some(sound_class) = Class::get("NSSound") else {
+            return;
+        };
+        let Some(data_class) = Class::get("NSData") else {
+            return;
+        };
+        let key = bytes.as_ptr() as usize;
+        // SAFETY: `bytes` is `'static`, so `NSData` wraps it without copying or freeing;
+        // each `NSSound` is retained once in `CACHED` and restarted cleanly via `stop` + `play`.
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let cache = CACHED.get_or_init(|| Mutex::new(HashMap::new()));
+            let sound: id = if let Ok(mut map) = cache.lock() {
+                if let Some(&ptr) = map.get(&key) {
+                    ptr as id
+                } else {
+                    let data: id = msg_send![
+                        data_class,
+                        dataWithBytesNoCopy: bytes.as_ptr() as *mut c_void
+                        length: bytes.len()
+                        freeWhenDone: objc::runtime::NO
+                    ];
+                    if data == nil {
+                        pool.drain();
+                        return;
+                    }
+                    let alloc: id = msg_send![sound_class, alloc];
+                    let created: id = msg_send![alloc, initWithData: data];
+                    if created != nil {
+                        map.insert(key, created as usize);
+                    }
+                    created
+                }
+            } else {
+                nil
+            };
+            if sound != nil {
+                let _: () = msg_send![sound, stop];
+                let _: BOOL = msg_send![sound, play];
+            }
+            pool.drain();
+        }
+    }
+
     pub fn play_sound(name: &str) {
         let Some(sound_class) = Class::get("NSSound") else {
             return;
@@ -334,16 +387,21 @@ mod tests {
     }
 
     #[test]
-    fn sound_presets_map_to_macos_system_sounds() {
+    fn sound_presets_resolve_to_audio() {
+        assert_eq!(NotificationSound::None.embedded_wav(), None);
         assert_eq!(NotificationSound::None.system_name(), None);
         for sound in NotificationSound::ALL {
             if sound != NotificationSound::None {
-                let name = sound.system_name().expect("non-muted sound must map to NSSound");
-                assert!(!name.is_empty());
+                let has_audio = sound.embedded_wav().is_some() || sound.system_name().is_some();
+                assert!(has_audio, "{sound:?} must provide embedded WAV or system sound");
             }
         }
-        assert_eq!(NotificationKind::Done.default_sound(), NotificationSound::Glass);
-        assert_eq!(NotificationKind::Attention.default_sound(), NotificationSound::Ping);
-        assert_eq!(NotificationKind::Error.default_sound(), NotificationSound::Basso);
+        for sound in NotificationSound::STUDIO {
+            let wav = sound.embedded_wav().expect("studio sound must embed WAV");
+            assert!(wav.starts_with(b"RIFF"), "{sound:?} must be a valid RIFF WAV");
+        }
+        assert_eq!(NotificationKind::Done.default_sound(), NotificationSound::Bloom);
+        assert_eq!(NotificationKind::Attention.default_sound(), NotificationSound::Pulse);
+        assert_eq!(NotificationKind::Error.default_sound(), NotificationSound::Ember);
     }
 }

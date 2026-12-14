@@ -8,7 +8,84 @@
 use super::*;
 use gpui_component::RopeExt as _;
 
+/// Priority decision for `Tab` (`IndentInline`) inside the chat composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerTabOutcome {
+    AcceptCommand,
+    AcceptMention,
+    ToggleWorkMode,
+}
+
+/// Returns `true` when the composer draft starts with `!` (ignoring leading
+/// whitespace), indicating inline shell mode.
+pub fn is_shell_input(text: &str) -> bool {
+    text.trim_start().starts_with('!')
+}
+
+/// Extracts the trimmed shell command following a leading `!`, or `None` when
+/// `text` is not shell input or contains no command after `!`.
+pub fn extract_shell_command(text: &str) -> Option<&str> {
+    let cmd = text.trim_start().strip_prefix('!')?.trim();
+    (!cmd.is_empty()).then_some(cmd)
+}
+
+/// Priority order for `Tab` inside the composer:
+/// 1. Active `/` command menu accepts the highlighted command.
+/// 2. Active `@` mention menu accepts the highlighted mention.
+/// 3. Otherwise toggle Build <-> Plan mode without moving focus out of the composer.
+pub const fn route_composer_tab(
+    command_menu_open: bool,
+    mention_menu_open: bool,
+) -> ComposerTabOutcome {
+    if command_menu_open {
+        ComposerTabOutcome::AcceptCommand
+    } else if mention_menu_open {
+        ComposerTabOutcome::AcceptMention
+    } else {
+        ComposerTabOutcome::ToggleWorkMode
+    }
+}
+
+/// Routes `Tab` (`IndentInline`) inside the composer according to
+/// `route_composer_tab`, invoking `toggle_work_mode` only when neither popup is active.
+pub fn handle_composer_tab(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    toggle_work_mode: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
+) -> ComposerTabOutcome {
+    let outcome = workspace.resolve_composer_tab(window, cx);
+    if outcome == ComposerTabOutcome::ToggleWorkMode {
+        toggle_work_mode(workspace, cx);
+    }
+    outcome
+}
+
 impl Workspace {
+    pub(super) fn resolve_composer_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ComposerTabOutcome {
+        let outcome = route_composer_tab(
+            self.is_command_menu_open(window, cx),
+            self.is_mention_menu_open(window, cx),
+        );
+        match outcome {
+            ComposerTabOutcome::AcceptCommand => {
+                self.accept_command(window, cx);
+            }
+            ComposerTabOutcome::AcceptMention => {
+                self.accept_mention(None, window, cx);
+                cx.stop_propagation();
+            }
+            ComposerTabOutcome::ToggleWorkMode => {
+                cx.stop_propagation();
+            }
+        }
+        outcome
+    }
+
     pub(super) fn apply_composer_command(
         &mut self,
         command: points::Command,
@@ -402,6 +479,9 @@ fn text_steps_between(text: &str, start: usize, end: usize) -> usize {
 /// Keep native movement out of the composer while one of its pickers owns
 /// ordinary vertical arrows. Geometry still provides the visual-row target.
 fn picker_owns_arrows(text: &str, cursor: usize) -> bool {
+    if is_shell_input(text) {
+        return false;
+    }
     let Some(before) = text.get(..cursor) else {
         return false;
     };
@@ -420,4 +500,47 @@ fn picker_owns_arrows(text: &str, cursor: usize) -> bool {
             .chars()
             .next_back()
             .is_none_or(|character| character.is_whitespace() || character == '(')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ComposerTabOutcome, extract_shell_command, is_shell_input, picker_owns_arrows,
+        route_composer_tab,
+    };
+
+    #[test]
+    fn shell_input_detection_and_command_extraction() {
+        assert!(is_shell_input("!ls"));
+        assert!(is_shell_input("   !git status"));
+        assert!(is_shell_input("!"));
+        assert!(is_shell_input("  !  "));
+        assert!(!is_shell_input(""));
+        assert!(!is_shell_input("/review"));
+        assert!(!is_shell_input("hello !ls"));
+
+        assert_eq!(extract_shell_command("!echo hello"), Some("echo hello"));
+        assert_eq!(extract_shell_command("  !  git status  "), Some("git status"));
+        assert_eq!(extract_shell_command("!"), None);
+        assert_eq!(extract_shell_command("  !   "), None);
+        assert_eq!(extract_shell_command("echo !hi"), None);
+        assert_eq!(extract_shell_command(""), None);
+    }
+
+    #[test]
+    fn composer_tab_priority_prefers_command_then_mention_then_work_mode() {
+        assert_eq!(route_composer_tab(true, true), ComposerTabOutcome::AcceptCommand);
+        assert_eq!(route_composer_tab(true, false), ComposerTabOutcome::AcceptCommand);
+        assert_eq!(route_composer_tab(false, true), ComposerTabOutcome::AcceptMention);
+        assert_eq!(route_composer_tab(false, false), ComposerTabOutcome::ToggleWorkMode);
+    }
+
+    #[test]
+    fn picker_owns_arrows_suppresses_pickers_in_shell_mode() {
+        assert!(!picker_owns_arrows("!/review", 8));
+        assert!(!picker_owns_arrows("!cat @src/main.rs", 17));
+        assert!(!picker_owns_arrows("  !@main", 8));
+        assert!(picker_owns_arrows("/review", 7));
+        assert!(picker_owns_arrows("read @src/main", 14));
+    }
 }

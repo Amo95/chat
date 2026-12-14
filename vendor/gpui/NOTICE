@@ -1,0 +1,42 @@
+GPUI 0.2.2
+Copyright 2022 - 2025 Zed Industries, Inc.
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+
+This is a vendored copy of the gpui 0.2.2 crate from crates.io, used by Chat
+through [patch.crates-io] in the root Cargo.toml.
+
+Modifications by Chat: backdrop blur (frosted glass) for the macOS Metal
+renderer, adapted from Monocode (MIT License). Every changed spot is marked
+"Chat: backdrop blur, adapted from Monocode (MIT)". Changed files:
+  src/scene.rs                      backdrop_blur_marker / backdrop_blur_sigma
+  src/style.rs                      background quad keeps a marker border colour
+  src/platform/mac/metal_renderer.rs MPSImageGaussianBlur backdrop pass
+  src/platform/mac/shaders.metal    backdrop_composite shaders
+  src/platform/mac/backdrop_blur.rs new: blur cache, MPS kernel, composite
+  src/platform/mac.rs               declares backdrop_blur
+  build.rs                          runtime-shader fallback when Xcode's
+                                    Metal Toolchain is missing
+
+Monocode license for the adapted parts:
+
+MIT License
+
+Copyright (c) 2026 Nick
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

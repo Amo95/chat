@@ -250,6 +250,61 @@ fn build_and_install(repo: &Path, mut progress: impl FnMut(BuildUpdate)) -> Resu
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartBlockerKind {
+    ActiveTurn,
+    QueuedMessage(usize),
+    UnsentDraft,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RestartBlocker {
+    kind: RestartBlockerKind,
+    thread_id: Option<usize>,
+    project_name: String,
+    thread_title: String,
+}
+
+impl RestartBlocker {
+    fn kind_label(&self) -> String {
+        match self.kind {
+            RestartBlockerKind::ActiveTurn => "Turn in progress".into(),
+            RestartBlockerKind::QueuedMessage(1) => "1 queued".into(),
+            RestartBlockerKind::QueuedMessage(n) => format!("{n} queued"),
+            RestartBlockerKind::UnsentDraft => "Unsent draft".into(),
+        }
+    }
+
+    fn short_reason(&self) -> String {
+        if self.thread_title.is_empty() {
+            self.kind_label()
+        } else {
+            format!("{} in {}", self.kind_label(), self.thread_title)
+        }
+    }
+
+    fn menu_label(&self) -> String {
+        let title = if self.thread_title.is_empty() {
+            "Current draft"
+        } else {
+            self.thread_title.as_str()
+        };
+        if self.project_name.is_empty() {
+            format!("{title} · {}", self.kind_label())
+        } else {
+            format!("{title} · {} · {}", self.project_name, self.kind_label())
+        }
+    }
+
+    fn glyph(&self) -> crate::icons::Glyph {
+        match self.kind {
+            RestartBlockerKind::ActiveTurn => crate::icons::Glyph::CircleDot,
+            RestartBlockerKind::QueuedMessage(_) => crate::icons::Glyph::Message,
+            RestartBlockerKind::UnsentDraft => crate::icons::Glyph::Pencil,
+        }
+    }
+}
+
 impl Workspace {
     pub(super) fn find_own_repo(&mut self, cx: &mut Context<Self>) {
         let build_checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -275,31 +330,204 @@ impl Workspace {
         .detach();
     }
 
-    fn restart_blocker(&self, cx: &App) -> Option<String> {
-        let threads = || self.projects.iter().flat_map(|project| &project.threads);
-        for thread in threads() {
-            if thread.is_active() {
-                return Some(format!("Turn in progress in {}", thread.title));
-            }
-            if !thread.queued.is_empty() {
-                return Some(format!("Queued message in {}", thread.title));
+    fn restart_blockers(&self, cx: &App) -> Vec<RestartBlocker> {
+        let mut blockers = Vec::new();
+        let mut seen_threads = std::collections::HashSet::new();
+
+        for project in &self.projects {
+            for thread in &project.threads {
+                if thread.is_active() {
+                    seen_threads.insert(thread.id);
+                    blockers.push(RestartBlocker {
+                        kind: RestartBlockerKind::ActiveTurn,
+                        thread_id: Some(thread.id),
+                        project_name: project.name.clone(),
+                        thread_title: thread.title.to_string(),
+                    });
+                } else if !thread.queued.is_empty() {
+                    seen_threads.insert(thread.id);
+                    blockers.push(RestartBlocker {
+                        kind: RestartBlockerKind::QueuedMessage(thread.queued.len()),
+                        thread_id: Some(thread.id),
+                        project_name: project.name.clone(),
+                        thread_title: thread.title.to_string(),
+                    });
+                }
             }
         }
 
-        let draft_thread = if !self.composer.read(cx).value().trim().is_empty() {
-            self.draft_owner
-        } else {
-            let (&id, _) = self
-                .drafts
-                .iter()
-                .find(|(_, draft)| !draft.composer.read(cx).value().trim().is_empty())?;
-            Some(id)
+        let find_thread = |id: usize| -> Option<(String, String)> {
+            self.projects.iter().find_map(|project| {
+                project
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (project.name.clone(), t.title.to_string()))
+            })
         };
-        let thread = threads().find(|thread| Some(thread.id) == draft_thread);
-        Some(thread.map_or_else(
-            || "Unsent draft".into(),
-            |thread| format!("Unsent draft in {}", thread.title),
-        ))
+
+        // Active composer draft
+        if !self.composer.read(cx).value().trim().is_empty() {
+            match self.draft_owner {
+                Some(id) if seen_threads.contains(&id) => {}
+                Some(id) => {
+                    if let Some((project_name, thread_title)) = find_thread(id) {
+                        seen_threads.insert(id);
+                        blockers.push(RestartBlocker {
+                            kind: RestartBlockerKind::UnsentDraft,
+                            thread_id: Some(id),
+                            project_name,
+                            thread_title,
+                        });
+                    } else {
+                        blockers.push(RestartBlocker {
+                            kind: RestartBlockerKind::UnsentDraft,
+                            thread_id: None,
+                            project_name: self.current_project().name.clone(),
+                            thread_title: String::new(),
+                        });
+                    }
+                }
+                None => {
+                    blockers.push(RestartBlocker {
+                        kind: RestartBlockerKind::UnsentDraft,
+                        thread_id: None,
+                        project_name: self.current_project().name.clone(),
+                        thread_title: String::new(),
+                    });
+                }
+            }
+        }
+
+        // Stashed drafts in other threads (ignore orphaned drafts whose thread was deleted)
+        let mut stashed_ids: Vec<usize> = self
+            .drafts
+            .iter()
+            .filter(|(id, draft)| {
+                !seen_threads.contains(id)
+                    && !draft.composer.read(cx).value().trim().is_empty()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        stashed_ids.sort_unstable();
+        for id in stashed_ids {
+            if let Some((project_name, thread_title)) = find_thread(id) {
+                seen_threads.insert(id);
+                blockers.push(RestartBlocker {
+                    kind: RestartBlockerKind::UnsentDraft,
+                    thread_id: Some(id),
+                    project_name,
+                    thread_title,
+                });
+            }
+        }
+
+        blockers
+    }
+
+    fn restart_blocker(&self, cx: &App) -> Option<String> {
+        let blockers = self.restart_blockers(cx);
+        match blockers.len() {
+            0 => None,
+            1 => Some(blockers[0].short_reason()),
+            n => Some(format!("{n} chats need attention")),
+        }
+    }
+
+    fn clear_unsent_drafts_and_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_value("", window, cx));
+        for draft in self.drafts.values() {
+            draft.composer.update(cx, |c, cx| c.set_value("", window, cx));
+        }
+        self.restart_installed_update(cx);
+    }
+
+    fn open_restart_blockers_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .dismissed
+            .take()
+            .is_some_and(|(a, at)| a == "restart-feedback" && at.elapsed() < Duration::from_millis(400))
+        {
+            return;
+        }
+        let blockers = self.restart_blockers(cx);
+        if blockers.is_empty() {
+            self.restart_installed_update(cx);
+            return;
+        }
+        let searchable = (blockers.len() > 5).then_some("Filter chats…");
+        let weak = cx.entity().downgrade();
+        let build: popover::Builder = Rc::new(move |cx| {
+            let Some(ws_entity) = weak.upgrade() else {
+                return Vec::new();
+            };
+            let current = ws_entity.read(cx).restart_blockers(cx);
+            let mut entries = Vec::new();
+            entries.push(crate::menu::Entry::Label(
+                format!("Unfinished business ({})", current.len()).into(),
+            ));
+            for blocker in &current {
+                let target = weak.clone();
+                let tid = blocker.thread_id;
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(blocker.menu_label())
+                        .icon(blocker.glyph())
+                        .on_click(move |window, cx| {
+                            let _ = target.update(cx, |s, cx| {
+                                if let Some(id) = tid {
+                                    s.reveal_thread(id, window, cx);
+                                }
+                                s.composer.update(cx, |c, cx| c.focus(window, cx));
+                                cx.notify();
+                            });
+                        }),
+                ));
+            }
+            entries.push(crate::menu::Entry::Separator);
+            let drafts_only = !current.is_empty()
+                && current
+                    .iter()
+                    .all(|b| matches!(b.kind, RestartBlockerKind::UnsentDraft));
+            if drafts_only {
+                let target = weak.clone();
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Clear unsent drafts & restart")
+                        .icon(IconName::Delete)
+                        .on_click(move |window, cx| {
+                            let _ = target.update(cx, |s, cx| {
+                                s.clear_unsent_drafts_and_restart(window, cx);
+                            });
+                        }),
+                ));
+            }
+            let force = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Restart anyway")
+                    .icon(IconName::ArrowDown)
+                    .on_click(move |_, cx| {
+                        let _ = force.update(cx, |s, cx| {
+                            s.force_restart_installed_update(cx);
+                        });
+                    }),
+            ));
+            entries
+        });
+        self.open_popover(
+            true,
+            "restart-feedback",
+            position,
+            Corner::BottomRight,
+            320.,
+            searchable,
+            build,
+            window,
+            cx,
+        );
     }
 
     #[cfg(test)]
@@ -392,11 +620,15 @@ impl Workspace {
     }
 
     pub(super) fn restart_installed_update(&mut self, cx: &mut Context<Self>) {
-        if self.restart_blocker(cx).is_some() {
+        if !self.restart_blockers(cx).is_empty() {
             self.update_status = UpdateStatus::Deferred;
             cx.notify();
             return;
         }
+        self.force_restart_installed_update(cx);
+    }
+
+    pub(super) fn force_restart_installed_update(&mut self, cx: &mut Context<Self>) {
         let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; open \"$2\"";
         match Command::new("sh")
             .args(["-c", script, "sh", &std::process::id().to_string()])
@@ -430,39 +662,70 @@ impl Workspace {
                 .debug_selector(|| "install-update".into());
         let button = match action {
             Some(true) => button
-                .on_click(cx.listener(|s, _, _, cx| s.restart_installed_update(cx)))
+                .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                    if !s.restart_blockers(cx).is_empty() {
+                        s.update_status = UpdateStatus::Deferred;
+                        s.open_restart_blockers_menu(ev.position(), window, cx);
+                        cx.notify();
+                    } else {
+                        s.restart_installed_update(cx);
+                    }
+                }))
                 .into_any_element(),
             Some(false) => button
                 .on_click(cx.listener(|s, _, window, cx| s.install_update(window, cx)))
                 .into_any_element(),
             None => button.opacity(0.5).into_any_element(),
         };
+        let colors = palette(cx);
+        let blockers = if matches!(self.update_status, UpdateStatus::Deferred) {
+            self.restart_blockers(cx)
+        } else {
+            Vec::new()
+        };
         let status = match self.update_status {
-            UpdateStatus::Deferred => Some(self.restart_blocker(cx).map_or_else(
-                || "Ready to restart".to_string(),
-                |reason| format!("Restart paused · {reason}"),
-            )),
-            UpdateStatus::Failed => Some("Rebuild failed · click to retry".into()),
-            UpdateStatus::Installed => Some("Ready to restart".into()),
+            UpdateStatus::Deferred => Some(match blockers.len() {
+                0 => ("Ready to restart".to_string(), false),
+                1 => (format!("Restart paused · {}", blockers[0].short_reason()), true),
+                n => (format!("Restart paused · {n} chats need attention"), true),
+            }),
+            UpdateStatus::Failed => Some(("Rebuild failed · click to retry".into(), false)),
+            UpdateStatus::Installed => Some(("Ready to restart".into(), false)),
             _ => None,
         };
         Some(
             ui::row()
                 .gap(px(4.))
-                .when_some(status, |row, status| {
-                    row.child(
-                        div()
-                            .id("restart-feedback")
-                            .debug_selector(|| "restart-feedback".into())
-                            .max_w(px(260.))
-                            .truncate()
-                            .text_color(rgb(palette(cx).muted))
-                            .child(status.clone())
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(status.clone())
-                                    .build(window, cx)
-                            }),
-                    )
+                .when_some(status, |row, (status, interactive)| {
+                    let tip = if interactive {
+                        format!("{status} · click to jump to chat or restart")
+                    } else {
+                        status.clone()
+                    };
+                    let pill = ui::row()
+                        .id("restart-feedback")
+                        .debug_selector(|| "restart-feedback".into())
+                        .max_w(px(280.))
+                        .h(px(20.))
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .when(interactive, |s| {
+                            s.bg(rgb(colors.amber_tint))
+                                .text_color(rgb(colors.amber))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                                    s.open_restart_blockers_menu(ev.position(), window, cx);
+                                }))
+                        })
+                        .when(!interactive, |s| s.text_color(rgb(colors.muted)))
+                        .child(div().flex_1().min_w_0().truncate().child(status))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        });
+                    row.child(self.anchor("restart-feedback", pill))
                 })
                 .child(button)
                 .into_any_element(),

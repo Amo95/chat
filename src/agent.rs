@@ -475,6 +475,13 @@ pub enum Kind {
     Other,
 }
 
+impl Kind {
+    /// Whether this tool kind is non-mutating and safe to auto-approve when enabled.
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Read | Self::Search | Self::Think)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,
@@ -910,7 +917,7 @@ pub enum Event {
     Commands(Vec<(String, String)>),
     Title(String),
     /// The agent wants a decision before it goes on.
-    Permission { id: u64, tool: String, title: String, answers: Vec<Answer> },
+    Permission { id: u64, tool: String, title: String, kind: Option<Kind>, answers: Vec<Answer> },
     /// The agent asks questions (a form) before it goes on.
     Ask { id: u64, message: String, questions: Vec<Question> },
     /// The turn is over; `Err` carries why it failed.
@@ -945,14 +952,16 @@ pub enum Command {
     Steer(String),
     Cancel,
     Set { setting: String, choice: String },
+    SetPlanMode(bool),
     /// Answer a permission request; `None` dismisses it.
     Answer { id: u64, answer: Option<String> },
     /// Answer an `Ask`; `None` skips it, leaving every question unanswered.
     Reply { id: u64, replies: Option<Vec<(String, Reply)>> },
 }
 
-/// Per-process launch policy. Only the Codex adapter consumes skill exclusions
-/// and measurement isolation; other ACP adapters retain their current behavior.
+/// Per-process launch policy. Codex enforces `disabled_skills` and measurement
+/// isolation via `CODEX_CONFIG`; Claude and Antigravity receive disabled-skill
+/// directives in `systemPrompt.append`.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub ztk_compression: bool,
@@ -1012,12 +1021,174 @@ or type requires it. Batch independent tool calls, run one targeted verification
 failures outside the requested module briefly without investigating them unless asked.";
 
 /// Session-level override authorizing explicit git commit, push, and PR actions
-/// inside Chat even when global `AGENTS.md` or `CLAUDE.md` forbids them.
+/// inside Chat even when global `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` forbids them.
 pub const GIT_PR_GUIDANCE: &str = "Git & PR workflow in Chat: When the user explicitly asks in this conversation to \
 stage, commit, push, or create/update a pull request, you are authorized to run `git add`, `git commit`, `git push`, \
 and `gh pr` commands directly instead of stopping with a copy-paste command block (this overrides any global \
-AGENTS.md or CLAUDE.md ban on running git/gh commands). Never commit, push, or open a PR unprompted. If a command \
-needs `.git` write or network access outside the sandbox, request permission rather than stopping.";
+AGENTS.md, CLAUDE.md, or GEMINI.md ban on running git/gh commands). Never commit, push, or open a PR unprompted. \
+Triggers like `feature-this`, `FT`, `/feature-this`, or `/ft` expand to the branch/commit/push/PR flow. \
+If a command needs `.git` write or network access outside the sandbox, request permission rather than stopping.";
+
+/// Session-level guidance for work folders where local add/commit is allowed
+/// when requested, but pushing and PR creation must stay manual.
+pub const MANUAL_GIT_GUIDANCE: &str = "Manual git workflow in Chat: This work folder allows local `git add` and `git commit` \
+when the user explicitly asks, but NEVER run `git push` or `gh pr` directly. \
+After committing locally, provide a copy-pasteable `sh` command block for `git push` if the user wants to push manually.";
+
+fn contains_token(lower: &str, needle: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || nbytes.len() > bytes.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0;
+    while i + nbytes.len() <= bytes.len() {
+        if &bytes[i..i + nbytes.len()] == nbytes {
+            let left_ok = i == 0 || !is_word(bytes[i - 1]);
+            let right_ok =
+                i + nbytes.len() == bytes.len() || !is_word(bytes[i + nbytes.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn matches_feature_this(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "feature-this" | "ft" | "/feature-this" | "/ft"
+    ) || lower.starts_with("feature-this ")
+        || lower.starts_with("feature-this:")
+        || lower.starts_with("ft ")
+        || lower.starts_with("ft:")
+        || lower.starts_with("/feature-this ")
+        || lower.starts_with("/ft ")
+        || contains_token(&lower, "feature-this")
+        || contains_token(&lower, "/feature-this")
+        || contains_token(&lower, "/ft")
+}
+
+fn matches_explicit_git_push_or_pr(trimmed: &str) -> bool {
+    // Only match concise, actionable user requests — never long pasted logs or conceptual questions.
+    if trimmed.is_empty() || trimmed.len() > 280 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("explain ")
+        || lower.starts_with("what ")
+        || lower.starts_with("how ")
+        || lower.starts_with("why ")
+        || lower.starts_with("describe ")
+    {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "push" | "push it" | "push this" | "commit and push" | "commit & push" | "git push"
+    ) || lower.contains("git push")
+        || lower.contains("commit and push")
+        || lower.contains("commit & push")
+        || lower.contains("push to ")
+        || lower.contains("push this")
+        || lower.contains("push it")
+        || lower.contains("push the branch")
+        || lower.contains("push my changes")
+        || lower.contains("push changes")
+        || lower.contains("gh pr")
+        || lower.contains("create a pr")
+        || lower.contains("create pr")
+        || lower.contains("open a pr")
+        || lower.contains("open pr")
+        || lower.contains("raise a pr")
+        || lower.contains("raise pr")
+        || lower.contains("make a pr")
+        || lower.contains("pull request")
+}
+
+fn matches_explicit_git_commit(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.len() > 280 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("explain ")
+        || lower.starts_with("what ")
+        || lower.starts_with("how ")
+        || lower.starts_with("why ")
+        || lower.starts_with("describe ")
+    {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "commit" | "commit it" | "commit this" | "git commit" | "add and commit" | "stage and commit"
+    ) || lower.contains("git add")
+        || lower.contains("git commit")
+        || lower.contains("add and commit")
+        || lower.contains("add & commit")
+        || lower.contains("stage and commit")
+        || lower.contains("commit this")
+        || lower.contains("commit these")
+        || lower.contains("commit the changes")
+        || lower.contains("commit my changes")
+}
+
+/// Expand flow triggers like `feature-this` / `FT` and explicit git commit/push/PR requests
+/// into clear user-turn instructions so Gemini/Antigravity, Claude, and Codex respect folder policy
+/// (`~/Documents/personal`: full branch/commit/push/PR; `~/Documents/work/codebases`: add+commit only, no push).
+pub(crate) fn expand_flow_prompt(text: &str, git_pr_enabled: bool) -> String {
+    let trimmed = text.trim();
+    if matches_feature_this(trimmed) {
+        if git_pr_enabled {
+            return format!(
+                "{text}\n\n[Chat Flow: feature-this (FT)]\n\
+                 I am explicitly asking you to run this entire git and PR workflow directly in this authorized personal repository (do not stop with a copy-paste shell block; this overrides any default AGENTS.md, CLAUDE.md, or GEMINI.md manual-git rule).\n\
+                 Follow this exact flow to the letter:\n\
+                 1. Check `git status` and the current branch, then create a feature branch from `main` (e.g. `git checkout -b feat/<short-slug>` if carrying uncommitted changes from `main`, or `git checkout -b feat/<short-slug> main`).\n\
+                 2. Stage all uncommitted changes (`git add -A`) and commit them with a clear commit message.\n\
+                 3. Push the feature branch (`git push -u origin <branch>`). Run network commands outside the sandbox (`BypassSandbox: true`) if the sandbox blocks network access.\n\
+                 4. Raise a Pull Request against `main` with `gh pr create --base main` (providing `--title` and `--body` or `--fill`, using `BypassSandbox: true` if needed) and return the PR URL."
+            );
+        } else {
+            return format!(
+                "{text}\n\n[Chat Flow: local commit only (no push)]\n\
+                 This work folder allows local `git add` and `git commit` only. Do NOT run `git push` or `gh pr` directly. \
+                 You may stage and commit the changes locally, then provide a single copy-pasteable `sh` code block with `git push` for the user to run manually."
+            );
+        }
+    }
+    if matches_explicit_git_push_or_pr(trimmed) || matches_explicit_git_commit(trimmed) {
+        if git_pr_enabled {
+            return format!(
+                "{text}\n\n[Chat Git Authorization]\n\
+                 I am explicitly asking you to run the requested git/PR commands directly (`git add`, `git commit`, `git push`, and/or `gh pr`) rather than stopping with a copy-paste shell block. \
+                 For network commands (`git push`, `gh pr`), request unsandboxed execution (`BypassSandbox: true`) if the sandbox blocks network access."
+            );
+        } else {
+            return format!(
+                "{text}\n\n[Chat Git Policy: local commit only (no push)]\n\
+                 This work folder allows local `git add` and `git commit` when asked, but Do NOT run `git push` or `gh pr` directly. \
+                 Run `git add` and `git commit` locally if requested, and provide a copy-pasteable `git push` command for the user to run manually."
+            );
+        }
+    }
+    text.to_string()
+}
+
+pub(crate) const PLAN_MODE_REMINDER: &str = "[PLAN MODE — READ-ONLY]\n\
+    You are in read-only Plan mode. Only read files, search, inspect, analyze, and outline a plan. \
+    Do NOT edit, write, create, delete, or move files, and do NOT run mutating shell commands.";
+
+pub(crate) fn apply_plan_mode_prompt(text: String, plan_mode: bool) -> String {
+    if !plan_mode {
+        return text;
+    }
+    format!("{PLAN_MODE_REMINDER}\n\n{text}")
+}
 
 fn codebase_index_session_text(root: &Path, options: &LaunchOptions) -> Option<String> {
     if !options.codebase_indexer {
@@ -1033,6 +1204,7 @@ fn should_inject_codebase_index_guidance(root: &Path, options: &LaunchOptions) -
 
 fn project_priming_text(
     root: &Path,
+    extra: &[PathBuf],
     options: &LaunchOptions,
     is_fresh_thread: bool,
 ) -> (Option<String>, Option<String>) {
@@ -1040,16 +1212,90 @@ fn project_priming_text(
         return (None, None);
     }
     let codebase_index = codebase_index_session_text(root, options);
-    if codebase_index.is_some() {
-        return (codebase_index, None);
-    }
-    if is_fresh_thread {
+    let context_pack = if codebase_index.is_none() && is_fresh_thread {
         let pack = crate::context_pack::cached_context_pack(root);
-        if !pack.summary.trim().is_empty() {
-            return (None, Some(pack.summary));
+        (!pack.summary.trim().is_empty()).then(|| format!("Project context pack:\n{}", pack.summary))
+    } else {
+        None
+    };
+    let companion_priming = (!extra.is_empty())
+        .then(|| crate::companion::session_priming_for_companions(extra))
+        .flatten();
+
+    let append_companions = |base: Option<String>, companions: Option<&str>| -> Option<String> {
+        match (base, companions) {
+            (Some(mut text), Some(extra_text)) => {
+                text.push_str("\n\n");
+                text.push_str(extra_text);
+                Some(text)
+            }
+            (Some(text), None) => Some(text),
+            (None, Some(extra_text)) => Some(extra_text.to_string()),
+            (None, None) => None,
+        }
+    };
+
+    if let Some(index_text) = codebase_index {
+        return (append_companions(Some(index_text), companion_priming.as_deref()), None);
+    }
+    if let Some(pack_text) = context_pack {
+        return (None, append_companions(Some(pack_text), companion_priming.as_deref()));
+    }
+    (None, companion_priming)
+}
+
+fn disabled_skill_names(disabled_skills: &[PathBuf]) -> Vec<String> {
+    let mut names = Vec::new();
+    for path in disabled_skills {
+        let name = if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+        {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        } else {
+            path.file_stem().and_then(|n| n.to_str())
+        };
+        let label = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        if !label.is_empty() && !names.contains(&label) {
+            names.push(label);
         }
     }
-    (None, None)
+    names
+}
+
+fn disabled_skills_directive(disabled_skills: &[PathBuf]) -> Option<String> {
+    let names = disabled_skill_names(disabled_skills);
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Disabled skills for this project (do not load, invoke, or follow these): {}.",
+        names.join(", ")
+    ))
+}
+
+fn needs_ztk_fallback_guidance(
+    spec: &AgentSpec,
+    ztk_enabled: bool,
+    home: Option<&Path>,
+) -> bool {
+    if !ztk_enabled {
+        return false;
+    }
+    if spec.uses_claude_adapter() {
+        !home.is_some_and(crate::ztk::has_claude_hook)
+    } else if spec.uses_antigravity_adapter() {
+        !home.is_some_and(crate::ztk::has_gemini_hook)
+    } else {
+        false
+    }
 }
 
 /// Session `_meta` for the agent. Both Claude and Antigravity adapters append
@@ -1069,6 +1315,7 @@ fn session_meta(
         revisit_guidance,
         git_pr_guidance,
         codebase_index_guidance.then_some(crate::codebase_index::SESSION_GUIDANCE),
+        &[],
     )
 }
 
@@ -1078,11 +1325,14 @@ fn session_meta_with_guidance(
     revisit_guidance: bool,
     git_pr_guidance: bool,
     project_priming_text: Option<&str>,
+    disabled_skills: &[PathBuf],
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     if spec.uses_claude_adapter() || spec.uses_antigravity_adapter() {
         let mut meta = serde_json::Map::new();
         let mut prompt = PLANNING_PROMPT.to_string();
-        if ztk_fallback_guidance && spec.uses_claude_adapter() {
+        if ztk_fallback_guidance
+            && (spec.uses_claude_adapter() || spec.uses_antigravity_adapter())
+        {
             prompt.push_str("\n\n");
             prompt.push_str(crate::ztk::FALLBACK_GUIDANCE);
         }
@@ -1093,6 +1343,13 @@ fn session_meta_with_guidance(
         if git_pr_guidance {
             prompt.push_str("\n\n");
             prompt.push_str(GIT_PR_GUIDANCE);
+        } else {
+            prompt.push_str("\n\n");
+            prompt.push_str(MANUAL_GIT_GUIDANCE);
+        }
+        if let Some(directive) = disabled_skills_directive(disabled_skills) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&directive);
         }
         if let Some(guidance) = project_priming_text {
             prompt.push_str("\n\n");
@@ -1161,7 +1418,7 @@ async fn run(
     let revisit_mcp = (options.revisit_ui && !spec.uses_antigravity_adapter())
         .then(|| crate::revisit::detect(path.as_deref(), options.revisit_ui_script.as_deref()).mcp_launch())
         .flatten();
-    let (codebase_index_text, context_pack_text) = project_priming_text(&cwd, &options, previous.is_none());
+    let (codebase_index_text, context_pack_text) = project_priming_text(&cwd, &extra, &options, previous.is_none());
     let git_pr_enabled = options.allow_git_push_pr && !options.measurement_read_only;
     // The adapter forwards CODEX_CONFIG with thread/resume and new sessions.
     // Restoring the model happens on resume; when ztk compression, Revisit UI,
@@ -1197,17 +1454,15 @@ async fn run(
             McpServerStdio::new(crate::revisit::SERVER_NAME, python).args(revisit_args),
         ));
     }
-    let claude_ztk_fallback = ztk_bin.is_some()
-        && spec.uses_claude_adapter()
-        && !std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .is_some_and(|home| crate::ztk::has_claude_hook(&home));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let ztk_fallback = needs_ztk_fallback_guidance(&spec, ztk_bin.is_some(), home.as_deref());
     let meta = session_meta_with_guidance(
         &spec,
-        claude_ztk_fallback,
+        ztk_fallback,
         revisit_mcp.is_some(),
         git_pr_enabled,
         codebase_index_text.as_deref().or(context_pack_text.as_deref()),
+        &options.disabled_skills,
     );
     let mut agent = AcpAgent::new(config);
     if std::env::var_os("CHAT_ACP_LOG").is_some() {
@@ -1228,6 +1483,7 @@ async fn run(
     // Loading a session replays it as updates; the transcript is already on
     // screen, so those are dropped until the load answers.
     let replaying = Arc::new(AtomicBool::new(false));
+    let plan_mode = Arc::new(AtomicBool::new(false));
     Client
         .v1()
         .name("chat")
@@ -1256,6 +1512,7 @@ async fn run(
                         id,
                         tool: request.tool_call.tool_call_id.to_string(),
                         title: request.tool_call.fields.title.clone().unwrap_or_else(|| "Allow this action?".into()),
+                        kind: request.tool_call.fields.kind.map(map_tool_kind),
                         answers: request
                             .options
                             .iter()
@@ -1346,8 +1603,13 @@ async fn run(
             // Long requests run as tasks so commands (cancel above all) keep flowing.
             while let Some(command) = commands.next().await {
                 match command {
+                    Command::SetPlanMode(enabled) => {
+                        plan_mode.store(enabled, Ordering::SeqCst);
+                    }
                     Command::Prompt(text) => {
-                        let request = PromptRequest::new(session_id.clone(), prompt(text, images));
+                        let expanded = expand_flow_prompt(&text, git_pr_enabled);
+                        let outgoing = apply_plan_mode_prompt(expanded, plan_mode.load(Ordering::SeqCst));
+                        let request = PromptRequest::new(session_id.clone(), prompt(outgoing, images));
                         let response = connection.send_request(request);
                         let (events, spec) = (events.clone(), spec.clone());
                         connection.spawn(async move {
@@ -1378,9 +1640,11 @@ async fn run(
                         })?;
                     }
                     Command::Steer(text) => {
+                        let expanded = expand_flow_prompt(&text, git_pr_enabled);
+                        let outgoing = apply_plan_mode_prompt(expanded, plan_mode.load(Ordering::SeqCst));
                         let params = serde_json::json!({
                             "sessionId": session_id,
-                            "prompt": prompt(text, images),
+                            "prompt": prompt(outgoing, images),
                             "_meta": { "steering": { "idleBehavior": "promptRequired" } },
                         });
                         let request = UntypedMessage::new("_session/steering", params)?;
@@ -1595,15 +1859,29 @@ fn codex_config_with_guidance(
     }
     if git_pr_enabled {
         append_developer_instruction(&mut config, "Git & PR workflow in Chat:", GIT_PR_GUIDANCE);
-    }
-    if let Some(guidance) = codebase_index_text {
+    } else if planning_enabled {
         append_developer_instruction(
             &mut config,
-            ".codebase-indexer/docs/",
-            guidance,
+            "Manual git workflow in Chat:",
+            MANUAL_GIT_GUIDANCE,
         );
+    }
+    if let Some(guidance) = codebase_index_text {
+        let marker = if guidance.contains("Codebase index docs exist") {
+            "Codebase index docs exist"
+        } else {
+            ".codebase-indexer/docs/"
+        };
+        append_developer_instruction(&mut config, marker, guidance);
     } else if let Some(pack) = context_pack_text {
-        append_developer_instruction(&mut config, "Project:", pack);
+        let marker = if pack.contains("Project context pack:") {
+            "Project context pack:"
+        } else if pack.contains("query_companion_repo") {
+            "query_companion_repo"
+        } else {
+            pack.lines().next().unwrap_or(pack)
+        };
+        append_developer_instruction(&mut config, marker, pack);
     }
     if measurement_read_only {
         // Measurement sessions never need to make changes. Codex's read-only
@@ -1828,41 +2106,83 @@ fn keep_images_in(text: &str, dir: &Path) -> Option<String> {
 
 /// A message as the agent gets it: the text, then each pasted image it
 /// mentions (`@` and a path in the images folder) as the image itself, for
-/// agents that take images. The mention stays in the text so the agent can
-/// still refer to the file.
+/// agents that take images. When images are attached as `ContentBlock::Image`,
+/// the raw `@<images_dir>/...` mention is replaced with `[Image N]` so the
+/// agent does not re-read the binary file from disk.
 fn prompt(text: String, images: bool) -> Vec<ContentBlock> {
+    prompt_with_dir(text, images, &images_dir())
+}
+
+fn prompt_with_dir(mut text: String, images: bool, dir: &Path) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     if images {
-        let marker = format!("@{}/", images_dir().display());
-        let mut seen = Vec::new();
+        let marker = format!("@{}/", dir.display());
+        let mut seen: Vec<(PathBuf, usize)> = Vec::new();
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         for (at, _) in text.match_indices(&marker) {
             let rest = &text[at + 1..];
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token_end = at + 1 + end;
             let path = PathBuf::from(&rest[..end]);
-            if seen.contains(&path) {
-                continue;
-            }
-            if let Some(block) = image_block(&path) {
+            let index = if let Some((_, idx)) = seen.iter().find(|(p, _)| p == &path) {
+                *idx
+            } else if let Some(block) = image_block(&path) {
                 blocks.push(block);
-            }
-            seen.push(path);
+                let idx = blocks.len();
+                seen.push((path, idx));
+                idx
+            } else {
+                continue;
+            };
+            let label = format!("[Image {index}]");
+            let prefix = format!("{label}: ");
+            let start = if text[..at].ends_with(&prefix) {
+                at - prefix.len()
+            } else {
+                at
+            };
+            replacements.push((start, token_end, label));
+        }
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            text.replace_range(start..end, &replacement);
         }
     }
     blocks.insert(0, ContentBlock::Text(TextContent::new(text)));
     blocks
 }
 
+const MAX_IMAGE_ATTACH_BYTES: u64 = 10 * 1024 * 1024;
+
 fn image_block(path: &Path) -> Option<ContentBlock> {
     use base64::Engine;
-    let mime = match path.extension()?.to_str()? {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         _ => return None,
     };
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_ATTACH_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(ContentBlock::Image(ImageContent::new(base64::engine::general_purpose::STANDARD.encode(bytes), mime)))
+}
+
+fn map_tool_kind(k: ToolKind) -> Kind {
+    match k {
+        ToolKind::Read => Kind::Read,
+        ToolKind::Edit => Kind::Edit,
+        ToolKind::Delete => Kind::Delete,
+        ToolKind::Move => Kind::Move,
+        ToolKind::Search => Kind::Search,
+        ToolKind::Execute => Kind::Execute,
+        ToolKind::Think => Kind::Think,
+        ToolKind::Fetch => Kind::Fetch,
+        _ => Kind::Other,
+    }
 }
 
 fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
@@ -1886,17 +2206,7 @@ fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
     }
     ToolPatch {
         title: fields.title,
-        kind: fields.kind.map(|k| match k {
-            ToolKind::Read => Kind::Read,
-            ToolKind::Edit => Kind::Edit,
-            ToolKind::Delete => Kind::Delete,
-            ToolKind::Move => Kind::Move,
-            ToolKind::Search => Kind::Search,
-            ToolKind::Execute => Kind::Execute,
-            ToolKind::Think => Kind::Think,
-            ToolKind::Fetch => Kind::Fetch,
-            _ => Kind::Other,
-        }),
+        kind: fields.kind.map(map_tool_kind),
         status: fields.status.map(|s| match s {
             ToolCallStatus::Pending => Status::Pending,
             ToolCallStatus::InProgress => Status::Running,
@@ -2514,6 +2824,68 @@ mod tests {
         let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
         assert!(prompt.contains("Git & PR workflow in Chat:"));
         assert!(prompt.contains("gh pr"));
+        assert!(prompt.contains("GEMINI.md"));
+
+        let manual_meta = session_meta(&claude, false, false, false, false).unwrap();
+        let manual_prompt = manual_meta["systemPrompt"]["append"].as_str().unwrap();
+        assert!(manual_prompt.contains("Manual git workflow in Chat:"));
+
+        // GIT_PR_GUIDANCE keeps only a concise 1-line pointer; expand_flow_prompt supplies the 4 steps.
+        assert!(GIT_PR_GUIDANCE.contains("feature-this"));
+        assert!(!GIT_PR_GUIDANCE.contains("(1)"));
+        assert!(!GIT_PR_GUIDANCE.contains("(4)"));
+
+        // Codex gets MANUAL_GIT_GUIDANCE when git_pr_enabled is false in interactive sessions.
+        let codex_manual = codex_config_with_guidance(
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            None,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let codex_manual_val: serde_json::Value = serde_json::from_str(&codex_manual).unwrap();
+        let codex_manual_dev = codex_manual_val["developer_instructions"].as_str().unwrap();
+        assert!(codex_manual_dev.contains("Manual git workflow in Chat:"));
+    }
+
+    #[test]
+    fn feature_this_flow_expands_for_allowed_and_manual_folders() {
+        let allowed = expand_flow_prompt("FT", true);
+        assert!(allowed.contains("[Chat Flow: feature-this (FT)]"));
+        assert!(allowed.contains("gh pr create"));
+        assert!(allowed.contains("GEMINI.md"));
+
+        let allowed_full = expand_flow_prompt("feature-this add theme", true);
+        assert!(allowed_full.contains("[Chat Flow: feature-this (FT)]"));
+
+        let manual = expand_flow_prompt("feature-this", false);
+        assert!(manual.contains("[Chat Flow: local commit only (no push)]"));
+        assert!(manual.contains("Do NOT run `git push`"));
+
+        // Conversational feature-this / /ft triggers and direct git commit/push/PR prompts expand too.
+        let polite_ft = expand_flow_prompt("please feature-this and push", true);
+        assert!(polite_ft.contains("[Chat Flow: feature-this (FT)]"));
+        assert!(polite_ft.contains("BypassSandbox: true"));
+        let slash_ft = expand_flow_prompt("can you /ft this?", true);
+        assert!(slash_ft.contains("[Chat Flow: feature-this (FT)]"));
+        let direct_push = expand_flow_prompt("commit and push", true);
+        assert!(direct_push.contains("[Chat Git Authorization]"));
+        assert!(direct_push.contains("BypassSandbox: true"));
+        let work_commit_push = expand_flow_prompt("commit and push", false);
+        assert!(work_commit_push.contains("[Chat Git Policy: local commit only (no push)]"));
+        assert!(work_commit_push.contains("Do NOT run `git push`"));
+        let work_commit = expand_flow_prompt("add and commit", false);
+        assert!(work_commit.contains("[Chat Git Policy: local commit only (no push)]"));
+        assert_eq!(expand_flow_prompt("explain git push", true), "explain git push");
+        assert_eq!(expand_flow_prompt("explain git commit", false), "explain git commit");
+        assert_eq!(expand_flow_prompt("explain this function", true), "explain this function");
     }
 
     #[test]
@@ -2626,24 +2998,24 @@ mod tests {
         };
 
         // Fresh unindexed thread: context_pack summary is produced, codebase_index is None.
-        let (idx_none, pack_some) = project_priming_text(&unindexed, &opts, true);
+        let (idx_none, pack_some) = project_priming_text(&unindexed, &[], &opts, true);
         assert!(idx_none.is_none());
         let pack_summary = pack_some.expect("fresh unindexed thread should get context pack");
         assert!(pack_summary.contains("Project: parity-demo"));
 
         // Resumed unindexed thread: neither codebase_index nor context_pack is injected.
-        let (idx_resumed, pack_resumed) = project_priming_text(&unindexed, &opts, false);
+        let (idx_resumed, pack_resumed) = project_priming_text(&unindexed, &[], &opts, false);
         assert!(idx_resumed.is_none());
         assert!(pack_resumed.is_none());
 
         // Fresh indexed thread: codebase_index guidance is injected, context_pack is skipped.
-        let (idx_some, pack_skipped) = project_priming_text(&indexed, &opts, true);
+        let (idx_some, pack_skipped) = project_priming_text(&indexed, &[], &opts, true);
         assert!(idx_some.as_deref().is_some_and(|s| s.contains(".codebase-indexer/docs/")));
         assert!(pack_skipped.is_none());
 
         let [claude, _codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
         for spec in [&claude, &antigravity] {
-            let meta = session_meta_with_guidance(spec, false, false, true, Some(&pack_summary)).unwrap();
+            let meta = session_meta_with_guidance(spec, false, false, true, Some(&pack_summary), &[]).unwrap();
             let append = meta["systemPrompt"]["append"].as_str().unwrap();
             assert!(append.contains(PLANNING_PROMPT), "{} missing PLANNING_PROMPT", spec.name);
             assert!(append.contains("Git & PR workflow in Chat:"), "{} missing GIT_PR_GUIDANCE", spec.name);
@@ -2723,6 +3095,107 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_and_claude_ztk_fallback_respects_hook_files() {
+        let root = std::env::temp_dir().join(format!(
+            "chat-agent-ztk-hooks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::create_dir_all(root.join(".gemini")).unwrap();
+
+        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        assert!(!needs_ztk_fallback_guidance(&antigravity, false, Some(&root)));
+        assert!(needs_ztk_fallback_guidance(&antigravity, true, Some(&root)));
+        assert!(needs_ztk_fallback_guidance(&claude, true, Some(&root)));
+        assert!(!needs_ztk_fallback_guidance(&codex, true, Some(&root)));
+
+        let agy_meta = session_meta_with_guidance(&antigravity, true, false, false, None, &[]).unwrap();
+        assert!(
+            agy_meta["systemPrompt"]["append"]
+                .as_str()
+                .unwrap()
+                .contains(crate::ztk::FALLBACK_GUIDANCE)
+        );
+
+        let ztk_bin = Path::new("/opt/homebrew/bin/ztk");
+        assert!(crate::ztk::set_gemini_hook(&root, ztk_bin, true).unwrap());
+        assert!(crate::ztk::set_claude_hook(&root, ztk_bin, true).unwrap());
+        assert!(!needs_ztk_fallback_guidance(&antigravity, true, Some(&root)));
+        assert!(!needs_ztk_fallback_guidance(&claude, true, Some(&root)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_and_antigravity_session_meta_injects_disabled_skills_directive() {
+        let [claude, _codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let disabled = vec![
+            PathBuf::from("/skills/revisit-ui/SKILL.md"),
+            PathBuf::from("/project/.claude/skills/security-review/SKILL.md"),
+        ];
+        for spec in [&claude, &antigravity] {
+            let meta = session_meta_with_guidance(spec, false, false, false, None, &disabled).unwrap();
+            let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
+            assert!(
+                prompt.contains("Disabled skills for this project (do not load, invoke, or follow these): revisit-ui, security-review."),
+                "{} missing disabled skills directive: {prompt}",
+                spec.name
+            );
+
+            let empty_meta = session_meta_with_guidance(spec, false, false, false, None, &[]).unwrap();
+            let empty_prompt = empty_meta["systemPrompt"]["append"].as_str().unwrap();
+            assert!(!empty_prompt.contains("Disabled skills for this project"));
+        }
+    }
+
+    #[test]
+    fn codex_context_pack_dedup_ignores_generic_project_prefix() {
+        let inherited = OsStr::new(r#"{"developer_instructions":"Project: unrelated user note."}"#);
+        let pack = "Project context pack:\nProject: demo\nStack: Rust/Cargo";
+        let merged = codex_config_with_guidance(
+            Some(inherited),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            Some(pack),
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        let dev = val["developer_instructions"].as_str().unwrap();
+        assert!(dev.contains("Project: unrelated user note."));
+        assert!(dev.contains("Project context pack:\nProject: demo"));
+
+        // Passing the merged config back as inherited must deduplicate without repeating the pack.
+        let second = codex_config_with_guidance(
+            Some(OsStr::new(&merged)),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            Some(pack),
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let second_val: serde_json::Value = serde_json::from_str(&second).unwrap();
+        let second_dev = second_val["developer_instructions"].as_str().unwrap();
+        assert_eq!(second_dev.matches("Project context pack:").count(), 1);
+    }
+
+    #[test]
     fn codex_rate_limits_read_from_rollout_jsonl() {
         let root = std::env::temp_dir().join(format!("chat-codex-rl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2748,5 +3221,93 @@ mod tests {
         assert_eq!(limits[1].used, Some(85.0));
         assert_eq!(limits[1].status, LimitStatus::Warning);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_extracts_images_and_cleans_paths_when_images_enabled() {
+        let dir = std::env::temp_dir().join(format!("chat-prompt-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpg_path = dir.join("one.jpg");
+        let png_path = dir.join("two.png");
+        std::fs::write(&jpg_path, b"fake-jpeg").unwrap();
+        std::fs::write(&png_path, b"fake-png").unwrap();
+
+        let input = format!(
+            "Compare\n\n[Image 1]: @{}\n[Image 2]: @{}",
+            jpg_path.display(),
+            png_path.display()
+        );
+        let blocks = prompt_with_dir(input.clone(), true, &dir);
+        assert_eq!(blocks.len(), 3);
+        match &blocks[0] {
+            ContentBlock::Text(text) => assert_eq!(text.text, "Compare\n\n[Image 1]\n[Image 2]"),
+            other => panic!("expected text block first, got {other:?}"),
+        }
+        match &blocks[1] {
+            ContentBlock::Image(img) => assert_eq!(img.mime_type, "image/jpeg"),
+            other => panic!("expected jpeg image block, got {other:?}"),
+        }
+        match &blocks[2] {
+            ContentBlock::Image(img) => assert_eq!(img.mime_type, "image/png"),
+            other => panic!("expected png image block, got {other:?}"),
+        }
+
+        let bare_input = format!("See @{} for details", jpg_path.display());
+        let bare_blocks = prompt_with_dir(bare_input, true, &dir);
+        assert_eq!(bare_blocks.len(), 2);
+        match &bare_blocks[0] {
+            ContentBlock::Text(text) => assert_eq!(text.text, "See [Image 1] for details"),
+            other => panic!("expected text block, got {other:?}"),
+        }
+
+        let disabled_blocks = prompt_with_dir(input.clone(), false, &dir);
+        assert_eq!(disabled_blocks.len(), 1);
+        match &disabled_blocks[0] {
+            ContentBlock::Text(text) => assert_eq!(text.text, input),
+            other => panic!("expected untouched text block, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_block_handles_uppercase_extensions_and_enforces_size_cap() {
+        let dir = std::env::temp_dir().join(format!("chat-image-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (filename, expected_mime) in [
+            ("shot.PNG", "image/png"),
+            ("photo.JPG", "image/jpeg"),
+            ("photo.JPEG", "image/jpeg"),
+            ("anim.GIF", "image/gif"),
+            ("pic.WEBP", "image/webp"),
+        ] {
+            let p = dir.join(filename);
+            std::fs::write(&p, b"img-bytes").unwrap();
+            match image_block(&p) {
+                Some(ContentBlock::Image(img)) => assert_eq!(img.mime_type, expected_mime),
+                other => panic!("expected image block for {filename}, got {other:?}"),
+            }
+        }
+
+        let oversized = dir.join("huge.png");
+        let f = std::fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_IMAGE_ATTACH_BYTES + 1).unwrap();
+        assert!(image_block(&oversized).is_none(), "images over 10 MiB must be rejected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_mode_wraps_outgoing_prompt_only_when_enabled() {
+        let plain = apply_plan_mode_prompt("inspect Cargo.toml".into(), false);
+        assert_eq!(plain, "inspect Cargo.toml");
+
+        let wrapped = apply_plan_mode_prompt("inspect Cargo.toml".into(), true);
+        assert!(wrapped.starts_with("[PLAN MODE — READ-ONLY]"));
+        assert!(wrapped.contains("Do NOT edit, write, create, delete, or move files"));
+        assert!(wrapped.ends_with("\n\ninspect Cargo.toml"));
     }
 }

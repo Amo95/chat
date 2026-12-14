@@ -185,6 +185,9 @@ fn tokens(text: &str, mentions: &[FileMention]) -> Vec<Range<usize>> {
 
 /// The `@query` being typed before the cursor: where its `@` is, and the query.
 fn query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    if super::composer_keys::is_shell_input(text) {
+        return None;
+    }
     let before = text.get(..cursor)?;
     let at = before.rfind('@')?;
     let query = &before[at + 1..];
@@ -439,7 +442,15 @@ impl Workspace {
             return None;
         }
         let text = input.value();
+        if super::composer_keys::is_shell_input(&text) {
+            return None;
+        }
         query_at(&text, input.cursor()).map(|(at, q)| (at, q.to_string()))
+    }
+
+    /// Whether the `@` mention popup is currently open for the composer.
+    pub(super) fn is_mention_menu_open(&self, window: &Window, cx: &App) -> bool {
+        self.mention_query(window, cx).is_some()
     }
 
     /// Build the project's index in the background, unless a fresh one is there.
@@ -492,7 +503,7 @@ impl Workspace {
         ranked.into_iter().take(limit).map(|(_, c)| c).collect()
     }
 
-    fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.activate_pending_draft(window, cx);
         let Some((at, query)) = self.mention_query(window, cx) else { return false };
         let matches = self.mention_matches(&query);
@@ -727,7 +738,7 @@ impl Workspace {
             .id("mentions")
             .occlude()
             .p_1()
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(10.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
             .rounded(px(10.))
@@ -817,6 +828,14 @@ mod tests {
         assert_eq!(query_at("@", 1), Some((0, "")));
         assert_eq!(query_at("mail me@host", 12), None);
         assert_eq!(query_at("@done and more", 14), None);
+    }
+
+    #[test]
+    fn suppresses_mentions_in_shell_mode() {
+        assert_eq!(query_at("!cat @src/ma", 12), None);
+        assert_eq!(query_at("!hello @main", 12), None);
+        assert_eq!(query_at("  !@main", 8), None);
+        assert_eq!(query_at("hello! @main", 12), Some((7, "main")));
     }
 
     #[test]

@@ -43,6 +43,7 @@ $icon_key
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSAppleEventsUsageDescription</key><string>Chat uses Automation and Accessibility to run workflows and assist across apps on your Mac.</string>
 </dict></plist>
 PLIST
 # macOS remembers privacy grants (Documents, Screen Recording, ...) by the

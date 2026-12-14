@@ -28,7 +28,53 @@ impl ThreadState {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkMode {
+    #[default]
+    Build,
+    Plan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellExecution {
+    pub id: u64,
+    pub command: String,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub attached_to_agent: bool,
+    #[serde(default)]
+    pub consumed: bool,
+    #[serde(default)]
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnFileStat {
+    pub path: PathBuf,
+    pub adds: u64,
+    pub dels: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnDiffSummary {
+    /// Index in `Thread::blocks` of the `Block::User` that started this turn.
+    pub turn_block: usize,
+    #[serde(default)]
+    pub pre_tree: Option<String>,
+    #[serde(default)]
+    pub post_tree: Option<String>,
+    #[serde(default)]
+    pub files: Vec<TurnFileStat>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub title: String,
@@ -41,7 +87,7 @@ pub struct ToolCall {
     pub locations: Vec<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Permission {
     pub id: u64,
     pub title: String,
@@ -57,6 +103,9 @@ impl Permission {
     /// Whether the answer given let the call go ahead; `None` while waiting or dismissed.
     pub fn allowed(&self) -> Option<bool> {
         let chosen = self.chosen.as_ref()?;
+        if chosen == "Blocked (Plan)" {
+            return Some(false);
+        }
         self.answers.iter().find(|a| &a.name == chosen).map(|a| a.allow)
     }
 }
@@ -153,6 +202,9 @@ pub(crate) fn sanitize_agent_title(raw: &str) -> Option<String> {
     if let Some((_, after)) = scope.rsplit_once("</handoff>") {
         scope = after;
     }
+    if let Some((_, after)) = scope.rsplit_once("</shell_output>") {
+        scope = after;
+    }
     for line in scope.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -166,7 +218,9 @@ pub(crate) fn sanitize_agent_title(raw: &str) -> Option<String> {
             || lower.starts_with("<context")
             || lower.starts_with("</context")
             || lower.starts_with("<user_request")
-            || lower.starts_with("</user_request");
+            || lower.starts_with("</user_request")
+            || lower.starts_with("<shell_output")
+            || lower.starts_with("</shell_output");
         let digest_header = trimmed.starts_with("Continuing from thread \"")
             || trimmed == "## Working Memory"
             || trimmed == "Project context:";
@@ -194,7 +248,7 @@ pub fn kind_name(kind: Kind) -> &'static str {
 }
 
 /// Questions the agent asked, with what's been picked so far.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Ask {
     pub id: u64,
     pub message: String,
@@ -205,7 +259,7 @@ pub struct Ask {
     pub outcome: Option<AskOutcome>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum AskOutcome {
     /// Each answered question, by its label, and the answer as shown.
     Answered(Vec<(String, String)>),
@@ -300,7 +354,7 @@ pub fn now_ms() -> i64 {
 
 /// What the user sent, and when. Threads saved before messages carried a time
 /// stored just the text, so either form reads back.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(from = "SavedMessage")]
 pub struct Message {
     pub text: SharedString,
@@ -334,7 +388,7 @@ impl Message {
 const STOPPED: &str = "Stopped";
 const INTERRUPTED: &str = "Interrupted when Chat closed.";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Block {
     User(Message),
     /// Agent prose, grown chunk by chunk.
@@ -371,6 +425,8 @@ pub enum Block {
         #[serde(default)]
         note: bool,
     },
+    /// Inline shell command run directly by the user from the composer (`!cmd`).
+    Shell(ShellExecution),
 }
 
 /// The live connection behind a thread. Dropping it stops the agent process.
@@ -468,6 +524,18 @@ pub struct Thread {
     pub(crate) saved_revision: Option<u64>,
     /// Per-turn git tree checkpoints recorded as `(block_index, git_tree_sha)`.
     pub(crate) turn_checkpoints: Vec<(usize, String)>,
+    /// Build (full tools) vs Plan (read-only) composer/session mode.
+    pub work_mode: WorkMode,
+    /// Pre-Plan `Role::Mode` choice id remembered so toggling back to Build restores it.
+    pub build_mode_choice: Option<String>,
+    /// Per-turn modified-file diff summaries indexed by `turn_block`.
+    pub turn_diffs: Vec<TurnDiffSummary>,
+    /// Compacted context injected on the first prompt of a newly forked or truncated thread.
+    pub pending_fork_context: Option<String>,
+    /// Set by `truncate_to_turn` so the next `Store::plan` trims stale `turns` rows in SQLite.
+    pub(crate) turns_trimmed: bool,
+    /// Session-only toggle: auto-approve all permission prompts in this thread.
+    pub allow_all_permissions: bool,
     /// Changes whenever transcript-derived UI needs a new row plan.
     transcript_revision: Cell<u64>,
 }
@@ -583,6 +651,12 @@ impl Thread {
             changes_cache: RefCell::new(None),
             saved_revision: None,
             turn_checkpoints: Vec::new(),
+            work_mode: WorkMode::Build,
+            build_mode_choice: None,
+            turn_diffs: Vec::new(),
+            pending_fork_context: None,
+            turns_trimmed: false,
+            allow_all_permissions: false,
             transcript_revision: Cell::new(0),
         }
     }
@@ -622,6 +696,8 @@ impl Thread {
     fn prompt(&mut self, shown: impl Into<SharedString>, mut prompt: String) {
         if let Some(brief) = self.pending_brief() {
             prompt = format!("{brief}\n\n{prompt}");
+        } else if let Some(fork_ctx) = self.pending_fork_context.take() {
+            prompt = format!("{fork_ctx}\n\n{prompt}");
         }
         self.turn_start = self.blocks.len();
         self.blocks.push(Block::User(Message::now(shown)));
@@ -1081,6 +1157,25 @@ impl Thread {
             }
         }
     }
+    /// Look up the tool kind for a tool call already seen in the current turn.
+    pub fn tool_kind(&self, tool_id: &str) -> Option<Kind> {
+        self.blocks[self.turn_start.min(self.blocks.len())..]
+            .iter()
+            .rev()
+            .find_map(|b| match b {
+                Block::Tool(t) if t.id == tool_id => Some(t.kind),
+                _ => None,
+            })
+    }
+
+    /// The earliest unanswered permission card in this thread, if any.
+    pub fn first_pending_permission(&self) -> Option<&Permission> {
+        self.blocks.iter().find_map(|b| match b {
+            Block::Permission(p) if p.chosen.is_none() => Some(p),
+            _ => None,
+        })
+    }
+
     /// Whether a permission or a question still waits on the user.
     pub fn awaiting_user(&self) -> bool {
         self.blocks.iter().any(|b| match b {
@@ -1219,7 +1314,6 @@ impl Thread {
             &event,
             Event::Plan(_)
                 | Event::Settings(_)
-                | Event::TurnUsage(_)
                 | Event::RateLimit(_)
                 | Event::Commands(_)
                 | Event::Title(_)
@@ -1325,7 +1419,7 @@ impl Thread {
                     self.title = clean.into();
                 }
             }
-            Event::Permission { id, tool, title, answers } => {
+            Event::Permission { id, tool, title, answers, .. } => {
                 self.blocks.push(Block::Permission(Permission { id, title, answers, chosen: None, tool }));
                 self.begin_user_wait_at(now_ms());
             }
@@ -1448,6 +1542,11 @@ impl Thread {
     /// the agent last did anything, so a cut-off turn's work ends there.
     pub fn settle(&mut self, saved_at: Option<i64>) {
         self.invalidate_context_audit();
+        for block in &mut self.blocks {
+            if let Block::Shell(s) = block {
+                s.running = false;
+            }
+        }
         if self.state.busy() {
             self.dismiss_permissions();
             self.settle_tools();
@@ -1504,6 +1603,236 @@ impl Thread {
         let changes = changes_in(&self.blocks);
         *self.changes_cache.borrow_mut() = Some((key, changes.clone()));
         changes
+    }
+
+    /// Completed inline shell executions whose output is attached and not yet sent to the agent.
+    pub fn unconsumed_shell_outputs(&self) -> Vec<&ShellExecution> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Shell(s) if s.attached_to_agent && !s.consumed && !s.running => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Mark all completed attached shell outputs as consumed after sending them with a prompt.
+    pub fn mark_shell_outputs_consumed(&mut self) {
+        let mut changed = false;
+        for block in &mut self.blocks {
+            if let Block::Shell(s) = block
+                && s.attached_to_agent
+                && !s.consumed
+                && !s.running
+            {
+                s.consumed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_transcript();
+        }
+    }
+
+    /// Half-open `[turn_block, end_exclusive)` block range for a turn starting at `Block::User`.
+    pub fn turn_bounds(&self, turn_block: usize) -> Option<(usize, usize)> {
+        if !matches!(self.blocks.get(turn_block), Some(Block::User(_))) {
+            return None;
+        }
+        let end = self.blocks[turn_block + 1..]
+            .iter()
+            .position(|b| matches!(b, Block::User(_)))
+            .map_or(self.blocks.len(), |rel| turn_block + 1 + rel);
+        Some((turn_block, end))
+    }
+
+    /// Recorded per-turn git diff summary, or a fallback synthesized from finished
+    /// `ToolCall::diffs` within `turn_bounds(turn_block)`.
+    pub fn diff_summary_for_turn(&self, turn_block: usize) -> Option<TurnDiffSummary> {
+        let (start, end) = self.turn_bounds(turn_block)?;
+        if let Some(summary) = self.turn_diffs.iter().find(|d| d.turn_block == turn_block) {
+            return Some(summary.clone());
+        }
+        let changes = changes_in(&self.blocks[start..end]);
+        if changes.is_empty() {
+            return None;
+        }
+        Some(TurnDiffSummary {
+            turn_block,
+            pre_tree: None,
+            post_tree: None,
+            files: changes
+                .into_iter()
+                .map(|c| TurnFileStat {
+                    path: c.path,
+                    adds: c.adds as u64,
+                    dels: c.dels as u64,
+                })
+                .collect(),
+        })
+    }
+
+    /// Revert the thread back to just before `turn_block`, returning the reverted user prompt.
+    pub fn truncate_to_turn(&mut self, turn_block: usize) -> Option<String> {
+        if self.unloaded {
+            return None;
+        }
+        let (prompt_text, msg_at) = match self.blocks.get(turn_block) {
+            Some(Block::User(m)) => (m.text.to_string(), m.at),
+            _ => return None,
+        };
+        let own_cutoff = msg_at.filter(|&ts| ts > 0);
+        let fallback_cutoff = if own_cutoff.is_none() {
+            self.blocks[..turn_block].iter().rev().find_map(|b| match b {
+                Block::TurnEnded { at, .. } if *at > 0 => Some((*at, true)),
+                Block::User(prev) => prev.at.filter(|&ts| ts > 0).map(|ts| (ts, false)),
+                Block::Shell(s) if s.at > 0 => Some((s.at, false)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
+        self.blocks.truncate(turn_block);
+        self.turn_checkpoints.retain(|(idx, _)| *idx < turn_block);
+        self.turn_diffs.retain(|d| d.turn_block < turn_block);
+
+        if turn_block == 0 {
+            self.turn_history.clear();
+            self.finished.clear();
+        } else if let Some(cutoff) = own_cutoff {
+            self.turn_history.retain(|r| r.started_at < cutoff);
+            self.finished.retain(|r| r.started_at < cutoff);
+        } else if let Some((cutoff, is_turn_end)) = fallback_cutoff {
+            let keep = |r: &TurnRecord| {
+                if is_turn_end {
+                    r.ended_at <= cutoff
+                } else {
+                    r.started_at <= cutoff
+                }
+            };
+            self.turn_history.retain(keep);
+            self.finished.retain(keep);
+        } else {
+            let kept_turns = self
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, Block::TurnEnded { .. }))
+                .count();
+            self.turn_history.truncate(kept_turns);
+            self.finished.truncate(kept_turns);
+        }
+
+        self.turn_start = self.blocks.len();
+        self.turn_began = None;
+        self.waiting_since = None;
+        self.turn_waited_ms = 0;
+        self.pending_steer = None;
+        self.state = ThreadState::Idle;
+        self.problem = None;
+        self.turn_spent = None;
+        self.turn_cost = 0.;
+        self.session_id = None;
+        self.pending_fork_context = (turn_block > 0).then(|| self.compact_digest("Assistant"));
+        if self.blocks.is_empty() {
+            self.plan.clear();
+        }
+        self.changes_cache.borrow_mut().take();
+        self.saved_revision = None;
+        self.turns_trimmed = true;
+        self.invalidate_context_audit();
+        Some(prompt_text)
+    }
+
+    /// Create an independent forked thread snapshot ending at `turn_block`'s turn.
+    pub fn fork_snapshot(
+        &self,
+        turn_block: usize,
+        new_id: usize,
+        title: SharedString,
+        agent_name: &str,
+    ) -> Option<Thread> {
+        if self.unloaded {
+            return None;
+        }
+        let (_, end_exclusive) = self.turn_bounds(turn_block)?;
+        let mut forked =
+            Thread::with_disabled_skills(new_id, self.agent, self.disabled_skills.clone());
+        forked.blocks = self.blocks[..end_exclusive].to_vec();
+        for block in &mut forked.blocks {
+            match block {
+                Block::Tool(t) if matches!(t.status, Status::Pending | Status::Running) => {
+                    t.status = Status::Failed;
+                }
+                Block::Permission(p) if p.chosen.is_none() => {
+                    p.chosen = Some("Dismissed".into());
+                }
+                Block::Ask(a) if a.outcome.is_none() => {
+                    a.outcome = Some(AskOutcome::Dismissed);
+                }
+                Block::Shell(s) if s.running => {
+                    s.running = false;
+                }
+                _ => {}
+            }
+        }
+        forked.work_mode = self.work_mode;
+        forked.build_mode_choice = self.build_mode_choice.clone();
+        forked.picks = self.current_picks();
+        forked.worktrees = self.worktrees.clone();
+        forked.turn_diffs = self
+            .turn_diffs
+            .iter()
+            .filter(|d| d.turn_block < end_exclusive)
+            .cloned()
+            .collect();
+        forked.turn_checkpoints = self
+            .turn_checkpoints
+            .iter()
+            .filter(|(idx, _)| *idx < end_exclusive)
+            .cloned()
+            .collect();
+
+        let turn_ended_at = self.blocks[turn_block..end_exclusive]
+            .iter()
+            .rev()
+            .find_map(|b| match b {
+                Block::TurnEnded { at, .. } if *at > 0 => Some(*at),
+                _ => None,
+            });
+        let next_turn_start = self.blocks.get(end_exclusive).and_then(|b| match b {
+            Block::User(m) => m.at.filter(|&ts| ts > 0),
+            _ => None,
+        });
+        forked.turn_history = if let Some(ended_at) = turn_ended_at {
+            self.turn_history
+                .iter()
+                .filter(|r| r.ended_at <= ended_at)
+                .cloned()
+                .collect()
+        } else if let Some(next_at) = next_turn_start {
+            self.turn_history
+                .iter()
+                .filter(|r| r.started_at < next_at)
+                .cloned()
+                .collect()
+        } else {
+            let count = self.blocks[..end_exclusive]
+                .iter()
+                .filter(|b| matches!(b, Block::TurnEnded { .. }))
+                .count();
+            self.turn_history.iter().take(count).cloned().collect()
+        };
+
+        let now = now_ms();
+        forked.title = title;
+        forked.created_at = Some(now);
+        forked.active_at = Some(now);
+        forked.session_id = None;
+        forked.turn_start = forked.blocks.len();
+        forked.pending_fork_context = Some(forked.compact_digest(agent_name));
+        forked.invalidate_context_audit();
+        Some(forked)
     }
 }
 
@@ -2075,6 +2404,9 @@ pub struct AuditHistorySummary {
     pub top_skills: Vec<(String, usize)>,
 }
 
+/// Estimated token threshold above which a single tool call is flagged as heavy.
+pub const HEAVY_TOOL_OUTPUT_TOKENS: u64 = 5_000;
+
 /// Full breakdown of what is contributing to a thread's context depletion and
 /// which skills are loaded vs passively adding frontmatter overhead.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2098,6 +2430,8 @@ pub struct ContextAudit {
     pub raw_shell_commands: usize,
     pub ztk_shell_commands: usize,
     pub large_edit_count: usize,
+    pub heavy_tool_count: usize,
+    pub largest_tool_tokens: u64,
     pub image_read_tokens: u64,
     pub tokens_per_turn: u64,
 }
@@ -2543,6 +2877,8 @@ impl Thread {
         let mut raw_shell_commands: usize = 0;
         let mut ztk_shell_commands: usize = 0;
         let mut large_edit_count: usize = 0;
+        let mut heavy_tool_count: usize = 0;
+        let mut largest_tool_tokens: u64 = 0;
         let mut image_read_tokens: u64 = 0;
 
         // Aggregate tool drains by (kind, label) so repeated reads/runs combine cleanly.
@@ -2719,6 +3055,10 @@ impl Thread {
                         DepletionKind::ToolSearch => tool_search_tokens += tok,
                         _ => {}
                     }
+                    if tok >= HEAVY_TOOL_OUTPUT_TOKENS {
+                        heavy_tool_count += 1;
+                    }
+                    largest_tool_tokens = largest_tool_tokens.max(tok);
 
                     if tok > 0 {
                         let verb = tool_verb(t);
@@ -2740,6 +3080,12 @@ impl Thread {
                             path,
                         });
                         entry.est_tokens += tok;
+                    }
+                }
+                Block::Shell(s) => {
+                    if s.consumed {
+                        conversation_tokens +=
+                            est_tokens_str(&s.command) + est_tokens_str(&s.output);
                     }
                 }
                 _ => {}
@@ -2872,6 +3218,14 @@ impl Thread {
                 if large_edit_count == 1 { "edit" } else { "edits" },
             ));
         }
+        if largest_tool_tokens >= 20_000 {
+            insights.push(format!(
+                "Single tool output reached ~{} tokens ({} heavy {} >= 5K) — hand off to a fresh thread to drop stale bloat.",
+                fmt_audit_tokens(largest_tool_tokens),
+                heavy_tool_count,
+                if heavy_tool_count == 1 { "call" } else { "calls" },
+            ));
+        }
         if image_read_tokens > 15_000 {
             insights.push(format!(
                 "Heavy raw image reads added ~{} tokens — use downscaled attachments instead of reading full-size images.",
@@ -2959,6 +3313,8 @@ impl Thread {
             raw_shell_commands,
             ztk_shell_commands,
             large_edit_count,
+            heavy_tool_count,
+            largest_tool_tokens,
             image_read_tokens,
             tokens_per_turn,
         }
@@ -2968,6 +3324,12 @@ impl Thread {
 /// Byte length of only the inserted and deleted lines between two texts so
 /// edit-token estimates reflect the diff hunk rather than the whole file twice.
 fn changed_diff_bytes(old: &str, new: &str) -> usize {
+    if old == new {
+        return 0;
+    }
+    if old.len().saturating_add(new.len()) > 200_000 {
+        return old.len().saturating_add(new.len());
+    }
     use similar::ChangeTag;
     similar::TextDiff::from_lines(old, new)
         .iter_all_changes()
@@ -2978,6 +3340,12 @@ fn changed_diff_bytes(old: &str, new: &str) -> usize {
 
 /// Lines added and removed between two texts.
 pub fn count(old: &str, new: &str) -> (usize, usize) {
+    if old == new {
+        return (0, 0);
+    }
+    if old.len().saturating_add(new.len()) > 200_000 {
+        return (new.lines().count(), old.lines().count());
+    }
     use similar::ChangeTag;
     similar::TextDiff::from_lines(old, new).iter_all_changes().fold((0, 0), |(adds, dels), change| match change.tag() {
         ChangeTag::Insert => (adds + 1, dels),
@@ -3007,7 +3375,14 @@ pub fn default_project_emoji(path: Option<&Path>) -> String {
     PROJECT_EMOJIS[(hash as usize) % PROJECT_EMOJIS.len()].to_string()
 }
 
+static NEXT_PROJECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_project_id() -> u64 {
+    NEXT_PROJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Project {
+    pub id: u64,
     pub name: String,
     /// `None` for regular chats, which aren't tied to a folder.
     pub path: Option<PathBuf>,
@@ -3020,6 +3395,7 @@ pub struct Project {
 impl Project {
     pub fn chats() -> Self {
         Self {
+            id: next_project_id(),
             name: "Chats".into(),
             path: None,
             folders: Vec::new(),
@@ -3030,6 +3406,7 @@ impl Project {
     pub fn open(entry: crate::settings::ProjectEntry) -> Self {
         let emoji = entry.emoji.unwrap_or_else(|| default_project_emoji(Some(&entry.path)));
         Self {
+            id: next_project_id(),
             name: entry.name.unwrap_or_else(|| folder_name(&entry.path)),
             path: Some(entry.path),
             folders: entry.folders,
@@ -3086,6 +3463,11 @@ const BRIEF_TOOLS: usize = 12;
 const BRIEF_PLAN: usize = 6_000;
 const BRIEF_FILES: usize = 10_000;
 const BRIEF_FAILURE: usize = 2_000;
+const COMPACT_BRIEF_BUDGET: usize = 16_000;
+const COMPACT_MESSAGE: usize = 1_500;
+const COMPACT_RECENT_MESSAGE: usize = 4_000;
+const COMPACT_PLAN: usize = 2_000;
+const COMPACT_FILES: usize = 2_000;
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -3104,6 +3486,24 @@ fn clip_tail(text: &str, max: usize) -> String {
     }
     let start = text.char_indices().nth(count - max).map_or(0, |(i, _)| i);
     format!("[cut] …{}", &text[start..])
+}
+
+/// The last `max_bytes` UTF-8 bytes of `text`, keeping the result <= `max_bytes`.
+fn clip_tail_bytes(text: &str, max_bytes: usize) -> String {
+    let text = text.trim();
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    const PREFIX: &str = "[cut] …";
+    if max_bytes <= PREFIX.len() {
+        return String::new();
+    }
+    let tail_budget = max_bytes - PREFIX.len();
+    let mut start = text.len().saturating_sub(tail_budget);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{PREFIX}{}", &text[start..])
 }
 
 const REDACTED: &str = "[redacted]";
@@ -3232,6 +3632,17 @@ fn handoff_text(text: &str, max: usize) -> String {
     clip(&redact(text), max)
 }
 
+/// Bound oversized tool output before redaction so 50k+ token outputs are
+/// never scanned or copied in full into handoff summaries.
+fn bounded_redact_tail(text: &str, max: usize) -> String {
+    let pre_limit = max.saturating_mul(2).max(4_096);
+    if text.len() > pre_limit {
+        clip_tail(&redact(&clip_tail(text, pre_limit)), max)
+    } else {
+        clip_tail(&redact(text), max)
+    }
+}
+
 fn brief_section(
     out: &mut String,
     heading: &str,
@@ -3349,16 +3760,26 @@ impl WorkingMemory {
             if combined_diff.len() < MAX_COMBINED_DIFF_BYTES {
                 let rel = display_path.to_string_lossy();
                 let old_text = change.old.as_deref().unwrap_or("");
-                let unified = similar::TextDiff::from_lines(old_text, &change.new)
-                    .unified_diff()
-                    .context_radius(3)
-                    .header(&format!("a/{rel}"), &format!("b/{rel}"))
-                    .to_string();
-                let remaining = MAX_COMBINED_DIFF_BYTES.saturating_sub(combined_diff.len());
-                if unified.len() <= remaining {
-                    combined_diff.push_str(&unified);
+                let remaining = MAX_COMBINED_DIFF_BYTES
+                    .saturating_sub(combined_diff.len())
+                    .min(8 * 1024);
+                if old_text.len() + change.new.len() > 200_000 {
+                    let marker = format!(
+                        "--- a/{rel}\n+++ b/{rel}\n@@ large diff (+{} -{} lines) truncated @@\n",
+                        change.adds, change.dels
+                    );
+                    combined_diff.push_str(clip(&marker, remaining).as_str());
                 } else {
-                    combined_diff.push_str(clip(&unified, remaining).as_str());
+                    let unified = similar::TextDiff::from_lines(old_text, &change.new)
+                        .unified_diff()
+                        .context_radius(3)
+                        .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                        .to_string();
+                    if unified.len() <= remaining {
+                        combined_diff.push_str(&unified);
+                    } else {
+                        combined_diff.push_str(clip(&unified, remaining).as_str());
+                    }
                 }
             }
         }
@@ -3381,7 +3802,7 @@ impl WorkingMemory {
                 };
                 let title = handoff_text(&tool.title, 160);
                 if tool.status == Status::Failed && !tool.output.trim().is_empty() {
-                    let tail = clip_tail(&redact(&tool.output), 200);
+                    let tail = bounded_redact_tail(&tool.output, 200);
                     Some(format!("{title} ({status}): {tail}"))
                 } else {
                     Some(format!("{title} ({status})"))
@@ -3486,12 +3907,14 @@ impl Thread {
     /// Compact digest of this thread's conversation and touched files for
     /// carrying work cleanly into a fresh thread.
     pub fn compact_digest(&self, agent_name: &str) -> String {
-        digest(
+        let title = handoff_text(&self.title, 200);
+        digest_with(
             &self.blocks,
             &self.plan,
             agent_name,
-            format!("Continuing from thread \"{}\".\n", self.title),
+            format!("<handoff>\nContinuing from thread \"{title}\".\n"),
             "Files touched",
+            DigestConfig::COMPACT,
         )
     }
 
@@ -3509,7 +3932,48 @@ impl Thread {
     }
 }
 
-fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String, files_heading: &str) -> String {
+struct DigestConfig {
+    total_budget: usize,
+    message_limit: usize,
+    recent_message_limit: usize,
+    plan_budget: usize,
+    files_budget: usize,
+    dedup_working_memory: bool,
+}
+
+impl DigestConfig {
+    const STANDARD: Self = Self {
+        total_budget: BRIEF_BUDGET,
+        message_limit: BRIEF_MESSAGE,
+        recent_message_limit: BRIEF_RECENT_MESSAGE,
+        plan_budget: BRIEF_PLAN,
+        files_budget: BRIEF_FILES,
+        dedup_working_memory: false,
+    };
+
+    const COMPACT: Self = Self {
+        total_budget: COMPACT_BRIEF_BUDGET,
+        message_limit: COMPACT_MESSAGE,
+        recent_message_limit: COMPACT_RECENT_MESSAGE,
+        plan_budget: COMPACT_PLAN,
+        files_budget: COMPACT_FILES,
+        dedup_working_memory: true,
+    };
+}
+
+fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, out: String, files_heading: &str) -> String {
+    digest_with(blocks, plan, from, out, files_heading, DigestConfig::STANDARD)
+}
+
+fn digest_with(
+    blocks: &[Block],
+    plan: &[(Step, String)],
+    from: &str,
+    mut out: String,
+    files_heading: &str,
+    cfg: DigestConfig,
+) -> String {
+    let has_handoff_tag = out.starts_with("<handoff>");
     let wm_brief = WorkingMemory::from_blocks_and_plan(blocks, plan, None).to_handoff_brief();
     if !wm_brief.is_empty() {
         if let Some(rest) = out.strip_prefix("<handoff>\n") {
@@ -3539,7 +4003,13 @@ fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String
         .map(|(i, _)| i)
         .take(BRIEF_RECENT_COUNT)
         .collect();
-    let limit = |i: usize| if recent.contains(&i) { BRIEF_RECENT_MESSAGE } else { BRIEF_MESSAGE };
+    let limit = |i: usize| {
+        if recent.contains(&i) {
+            cfg.recent_message_limit
+        } else {
+            cfg.message_limit
+        }
+    };
     let mut entries: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
     let mut more_tools = 0;
@@ -3612,6 +4082,24 @@ fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String
                 clip(from, 100),
                 clip(to, 100)
             )),
+            Block::Shell(s) => {
+                let exit = s
+                    .exit_code
+                    .map_or_else(|| "running".into(), |c| format!("exit {c}"));
+                let out = bounded_redact_tail(&s.output, 500);
+                if out.is_empty() {
+                    entries.push(format!(
+                        "**Shell (`$ {}`, {exit})**",
+                        handoff_text(&s.command, 200)
+                    ));
+                } else {
+                    entries.push(format!(
+                        "**Shell (`$ {}`, {exit}):**\n```\n{}\n```",
+                        handoff_text(&s.command, 200),
+                        out.replace("```", "'''")
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -3619,8 +4107,26 @@ fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String
     if entries.is_empty() {
         entries.push("Nothing new was said.".into());
     }
-    let conversation_budget = BRIEF_BUDGET
-        .saturating_sub(BRIEF_PLAN + BRIEF_FILES + BRIEF_FAILURE + out.len() + 256);
+    let changes = changes_in(blocks);
+    let include_plan = !plan.is_empty()
+        && !(cfg.dedup_working_memory && wm_brief.contains("\nPlan progress:"));
+    let include_files = !changes.is_empty()
+        && !(cfg.dedup_working_memory && wm_brief.contains("\nChanged files:"));
+
+    // Why the last turn stopped short is the first thing the next agent needs.
+    let last_turn = blocks.iter().rposition(|b| matches!(b, Block::User(_))).unwrap_or(0);
+    let failure = blocks[last_turn..].iter().rev().find_map(|b| match b {
+        Block::Tool(t) if t.status == Status::Failed && !t.output.trim().is_empty() => Some(t),
+        _ => None,
+    });
+
+    let failure_reserve = if failure.is_some() { BRIEF_FAILURE + 128 } else { 0 };
+    let plan_reserve = if include_plan { cfg.plan_budget + 64 } else { 0 };
+    let files_reserve = if include_files { cfg.files_budget + 64 } else { 0 };
+    let closing_reserve = if has_handoff_tag { 16 } else { 0 };
+    let conversation_budget = cfg.total_budget.saturating_sub(
+        out.len() + failure_reserve + plan_reserve + files_reserve + closing_reserve + 32,
+    );
     let mut total: usize = entries.iter().map(|entry| entry.len() + 2).sum();
     let mut dropped = 0;
     while total > conversation_budget && dropped + 2 < entries.len() {
@@ -3633,17 +4139,18 @@ fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String
             [format!("[{dropped} earlier entries left out]")],
         );
     }
-    out.push_str(&entries.join("\n\n"));
+    let entries_text = entries.join("\n\n");
+    if cfg.dedup_working_memory && entries_text.len() > conversation_budget {
+        if conversation_budget >= 32 {
+            out.push_str(&clip_tail_bytes(&entries_text, conversation_budget));
+        }
+    } else {
+        out.push_str(&entries_text);
+    }
 
-    // Why the last turn stopped short is the first thing the next agent needs.
-    let last_turn = blocks.iter().rposition(|b| matches!(b, Block::User(_))).unwrap_or(0);
-    let failure = blocks[last_turn..].iter().rev().find_map(|b| match b {
-        Block::Tool(t) if t.status == Status::Failed && !t.output.trim().is_empty() => Some(t),
-        _ => None,
-    });
     if let Some(tool) = failure {
         let title = handoff_text(&tool.title, 200);
-        let output = clip_tail(&redact(&tool.output), BRIEF_FAILURE - title.len().min(400) - 64);
+        let output = bounded_redact_tail(&tool.output, BRIEF_FAILURE - title.len().min(400) - 64);
         out.push_str(&format!(
             "\n\n## Last failed tool\n\n- {}: {title}\n```\n{}\n```",
             kind_name(tool.kind),
@@ -3651,32 +4158,37 @@ fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String
         ));
     }
 
-    let plan_lines = plan.iter().map(|(step, text)| {
-        let mark = match step {
-            Step::Done => "[x]",
-            Step::Doing => "[~]",
-            Step::Todo => "[ ]",
-        };
-        format!("- {mark} {}", handoff_text(text, 300))
-    });
-    brief_section(&mut out, "Plan", plan.len(), plan_lines, BRIEF_PLAN);
+    if include_plan {
+        let plan_lines = plan.iter().map(|(step, text)| {
+            let mark = match step {
+                Step::Done => "[x]",
+                Step::Doing => "[~]",
+                Step::Todo => "[ ]",
+            };
+            format!("- {mark} {}", handoff_text(text, 300))
+        });
+        brief_section(&mut out, "Plan", plan.len(), plan_lines, cfg.plan_budget);
+    }
 
-    let changes = changes_in(blocks);
-    let files = changes.iter().map(|change| {
-        let state = if change.old.is_none() {
-            "created"
-        } else {
-            "edited"
-        };
-        format!(
-            "- {} ({state}, +{} −{})",
-            handoff_text(&change.path.to_string_lossy(), 300),
-            change.adds,
-            change.dels
-        )
-    });
-    brief_section(&mut out, files_heading, changes.len(), files, BRIEF_FILES);
-    out.push_str("\n</handoff>");
+    if include_files {
+        let files = changes.iter().map(|change| {
+            let state = if change.old.is_none() {
+                "created"
+            } else {
+                "edited"
+            };
+            format!(
+                "- {} ({state}, +{} −{})",
+                handoff_text(&change.path.to_string_lossy(), 300),
+                change.adds,
+                change.dels
+            )
+        });
+        brief_section(&mut out, files_heading, changes.len(), files, cfg.files_budget);
+    }
+    if has_handoff_tag {
+        out.push_str("\n</handoff>");
+    }
     out
 }
 
@@ -4268,7 +4780,7 @@ mod tests {
         let mut t = Thread::new(1, 0);
         t.ready = true;
         t.state = ThreadState::Running;
-        t.apply(Event::Permission { id: 1, tool: "x".into(), title: "Edit".into(), answers: Vec::new() });
+        t.apply(Event::Permission { id: 1, tool: "x".into(), title: "Edit".into(), kind: None, answers: Vec::new() });
         t.apply(Event::Closed(None));
         assert!(t.state == ThreadState::Failed && !t.ready && t.problem.is_some());
         assert!(matches!(&t.blocks[0], Block::Permission(p) if p.chosen.is_some()));
@@ -4281,7 +4793,7 @@ mod tests {
         t.supports_steering = true;
         t.submit("initial", "initial".into(), true);
         t.apply(edit("x", Status::Running, "old", "new"));
-        t.apply(Event::Permission { id: 1, tool: "x".into(), title: "Edit".into(), answers: Vec::new() });
+        t.apply(Event::Permission { id: 1, tool: "x".into(), title: "Edit".into(), kind: None, answers: Vec::new() });
         t.submit("adjust", "adjust".into(), true);
         assert!(t.pending_steer.is_some());
         t.apply(Event::SteerEnded(Ok(SteerOutcome::Injected)));
@@ -5161,6 +5673,385 @@ mod tests {
         ));
         assert_eq!(t.finished.len(), 1);
         assert_eq!(t.finished[0].ended_at - t.finished[0].started_at, 10_000);
+    }
+
+    #[test]
+    fn context_audit_tracks_heavy_tool_outputs_and_truncates_huge_handoff_digests() {
+        let mut t = Thread::new(1, 0);
+        t.usage = Some((120_000, 258_000));
+        t.submit("inspect large log", "inspect large log".into(), false);
+
+        // Small tool call (< 5K tokens) should not increment heavy_tool_count.
+        t.apply(Event::Tool {
+            id: "small".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                title: Some("Read small.txt".into()),
+                output: Some("ok\n".repeat(100)),
+                ..Default::default()
+            },
+        });
+        // Heavy tool call (20_000 chars = 5_000 tokens).
+        t.apply(Event::Tool {
+            id: "medium-heavy".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Execute),
+                status: Some(Status::Done),
+                title: Some("cargo test".into()),
+                output: Some("x".repeat(20_000)),
+                ..Default::default()
+            },
+        });
+        // Massive 50K+ token failed tool output + massive diff.
+        let massive_output = format!("{}TAIL_MARKER", "Z".repeat(220_000));
+        t.apply(Event::Tool {
+            id: "huge-fail".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Execute),
+                status: Some(Status::Failed),
+                title: Some("run huge dump".into()),
+                output: Some(massive_output),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "huge-diff".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff {
+                    path: PathBuf::from("src/generated.rs"),
+                    old: Some("a\n".repeat(60_000)),
+                    new: "b\n".repeat(60_000),
+                }]),
+                ..Default::default()
+            },
+        });
+
+        let audit = t.context_audit("Claude Code", &[], &[], false);
+        assert_eq!(audit.heavy_tool_count, 3);
+        assert!(audit.largest_tool_tokens >= 55_000);
+        assert!(
+            audit
+                .insights
+                .iter()
+                .any(|i| i.contains("Single tool output reached") && i.contains("hand off")),
+            "expected bloat insight, got: {:?}",
+            audit.insights
+        );
+
+        let digest = t.compact_digest("Claude Code");
+        assert!(digest.len() <= COMPACT_BRIEF_BUDGET);
+        assert!(digest.starts_with("<handoff>\n"));
+        assert!(digest.ends_with("\n</handoff>"));
+        assert!(digest.contains("TAIL_MARKER"));
+        assert!(!digest.contains(&"Z".repeat(5_000)));
+        assert!(digest.contains("src/generated.rs"));
+    }
+
+    #[test]
+    fn compact_digest_bounds_size_avoids_duplicate_sections_and_balances_handoff_tags() {
+        let mut t = Thread::new(1, 0);
+        t.title = "Tighten compact digest".into();
+        for i in 0..20 {
+            let msg = format!("Turn {i}: {}", "detail ".repeat(400));
+            t.submit(msg.clone(), msg, false);
+            t.apply(Event::Text(format!("Reply {i}: {}", "analysis ".repeat(400))));
+            t.apply(Event::Tool {
+                id: format!("edit-{i}"),
+                patch: ToolPatch {
+                    kind: Some(Kind::Edit),
+                    status: Some(Status::Done),
+                    title: Some(format!("Edit src/file_{i}.rs")),
+                    diffs: Some(vec![FileDiff {
+                        path: PathBuf::from(format!("src/file_{i}.rs")),
+                        old: Some("old\n".into()),
+                        new: "new\n".into(),
+                    }]),
+                    ..Default::default()
+                },
+            });
+        }
+        t.plan = vec![
+            (Step::Done, "Inspect digest builder".into()),
+            (Step::Doing, "Deduplicate plan and files".into()),
+        ];
+
+        let compacted = t.compact_digest("Claude Code");
+        assert!(compacted.len() <= COMPACT_BRIEF_BUDGET);
+        assert!(compacted.starts_with("<handoff>\n"));
+        assert!(compacted.ends_with("\n</handoff>"));
+        assert_eq!(compacted.matches("<handoff>").count(), 1);
+        assert_eq!(compacted.matches("</handoff>").count(), 1);
+        assert!(compacted.contains("## Working Memory"));
+        assert!(compacted.contains("Changed files:"));
+        assert!(compacted.contains("Plan progress:"));
+        assert!(!compacted.contains("## Plan"));
+        assert!(!compacted.contains("## Files touched"));
+
+        // Direct digest without `<handoff>` wrapper must not emit an unmatched closing tag.
+        let untagged = digest(
+            &t.blocks,
+            &t.plan,
+            "Claude Code",
+            "Plain intro.\n".into(),
+            "Files touched",
+        );
+        assert!(!untagged.contains("<handoff>"));
+        assert!(!untagged.contains("</handoff>"));
+    }
+
+    #[test]
+    fn turn_usage_invalidates_audit_cache() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.submit("check", "check".into(), false);
+
+        let first = t.context_audit("Claude", &[], &[], false);
+        assert!(t.audit_cache.borrow().is_some());
+
+        t.apply(Event::TurnUsage(TurnUsage {
+            tokens: Tokens {
+                input: 100,
+                output: 50,
+                cache_read: 900,
+                cache_write: 0,
+            },
+            models: Vec::new(),
+        }));
+        assert!(t.audit_cache.borrow().is_none(), "TurnUsage must invalidate audit_cache");
+
+        let after = t.context_audit("Claude", &[], &[], false);
+        assert!(!Rc::ptr_eq(&first, &after));
+    }
+
+    #[test]
+    fn permission_blocked_plan_reports_denied_and_sanitize_strips_shell_output() {
+        let perm = Permission {
+            id: 1,
+            title: "Edit file".into(),
+            answers: vec![Answer { id: "allow".into(), name: "Allow".into(), allow: true }],
+            chosen: Some("Blocked (Plan)".into()),
+            tool: "t1".into(),
+        };
+        assert_eq!(perm.allowed(), Some(false));
+
+        let mut record = TurnRecord::default();
+        tally(&[Block::Permission(perm)], &mut record);
+        assert_eq!(record.denied, 1);
+        assert_eq!(record.allowed, 0);
+
+        assert_eq!(
+            sanitize_agent_title("<shell_output command=\"ls\" exit_code=\"0\">\nREADME.md\n</shell_output>\nFix build"),
+            Some("Fix build".into())
+        );
+        assert_eq!(
+            sanitize_agent_title("<shell_output command=\"ls\">\n</shell_output>"),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_execution_is_non_blank_and_tracks_unconsumed_outputs() {
+        let mut t = Thread::new(1, 0);
+        assert!(t.is_blank());
+
+        t.blocks.push(Block::Shell(ShellExecution {
+            id: 1,
+            command: "echo hi".into(),
+            cwd: PathBuf::from("/tmp"),
+            output: "hi\n".into(),
+            exit_code: Some(0),
+            running: false,
+            attached_to_agent: true,
+            consumed: false,
+            at: 100,
+        }));
+        t.blocks.push(Block::Shell(ShellExecution {
+            id: 2,
+            command: "sleep 1".into(),
+            cwd: PathBuf::from("/tmp"),
+            output: String::new(),
+            exit_code: None,
+            running: true,
+            attached_to_agent: true,
+            consumed: false,
+            at: 200,
+        }));
+        t.blocks.push(Block::Shell(ShellExecution {
+            id: 3,
+            command: "pwd".into(),
+            cwd: PathBuf::from("/tmp"),
+            output: "/tmp\n".into(),
+            exit_code: Some(0),
+            running: false,
+            attached_to_agent: false,
+            consumed: false,
+            at: 300,
+        }));
+
+        assert!(!t.is_blank());
+        let unconsumed = t.unconsumed_shell_outputs();
+        assert_eq!(unconsumed.len(), 1);
+        assert_eq!(unconsumed[0].id, 1);
+
+        t.mark_shell_outputs_consumed();
+        assert!(t.unconsumed_shell_outputs().is_empty());
+        assert!(matches!(&t.blocks[0], Block::Shell(s) if s.consumed));
+        assert!(matches!(&t.blocks[1], Block::Shell(s) if !s.consumed && s.running));
+    }
+
+    #[test]
+    fn diff_summary_truncate_to_turn_and_fork_snapshot_behave_cleanly() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.title = "Main thread".into();
+        t.work_mode = WorkMode::Plan;
+        t.picks = vec![("model".into(), "sonnet".into())];
+        t.worktrees.insert(PathBuf::from("/repo"), PathBuf::from("/repo"));
+
+        // Turn 0 (explicit timestamps)
+        t.blocks.push(Block::User(Message { text: "first turn".into(), at: Some(1_000) }));
+        t.blocks.push(Block::Tool(ToolCall {
+            id: "e0".into(),
+            title: "Edit a.rs".into(),
+            kind: Kind::Edit,
+            status: Status::Done,
+            diffs: vec![FileDiff {
+                path: PathBuf::from("a.rs"),
+                old: Some("old\n".into()),
+                new: "old\nnew\n".into(),
+            }],
+            output: String::new(),
+            locations: Vec::new(),
+        }));
+        t.blocks.push(Block::Text("First reply.".into()));
+        t.blocks.push(Block::TurnEnded { at: 2_000, worked_ms: 1_000 });
+        t.turn_history.push(TurnRecord {
+            started_at: 1_000,
+            ended_at: 2_000,
+            adds: 1,
+            files: 1,
+            stop: "finished",
+            ..Default::default()
+        });
+        t.turn_checkpoints.push((0, "aaaa".into()));
+
+        // Turn 1 (zero timestamp on Message, falls back to TurnEnded at 2_000)
+        let turn1_idx = t.blocks.len();
+        t.blocks.push(Block::User(Message { text: "second turn".into(), at: Some(0) }));
+        t.blocks.push(Block::Tool(ToolCall {
+            id: "e1".into(),
+            title: "Running tool".into(),
+            kind: Kind::Edit,
+            status: Status::Running,
+            diffs: Vec::new(),
+            output: String::new(),
+            locations: Vec::new(),
+        }));
+        t.blocks.push(Block::Permission(Permission {
+            id: 9,
+            title: "Allow?".into(),
+            answers: Vec::new(),
+            chosen: None,
+            tool: "e1".into(),
+        }));
+        t.blocks.push(Block::TurnEnded { at: 4_000, worked_ms: 1_500 });
+        t.turn_history.push(TurnRecord {
+            started_at: 2_500,
+            ended_at: 4_000,
+            stop: "finished",
+            ..Default::default()
+        });
+        t.turn_checkpoints.push((turn1_idx, "bbbb".into()));
+        t.turn_diffs.push(TurnDiffSummary {
+            turn_block: turn1_idx,
+            pre_tree: Some("bbbb".into()),
+            post_tree: Some("cccc".into()),
+            files: vec![TurnFileStat { path: PathBuf::from("b.rs"), adds: 3, dels: 1 }],
+        });
+        t.session_id = Some("sess-1".into());
+
+        // Turn bounds & diff summary fallback
+        assert_eq!(t.turn_bounds(0), Some((0, turn1_idx)));
+        assert_eq!(t.turn_bounds(1), None);
+        let fallback = t.diff_summary_for_turn(0).unwrap();
+        assert_eq!(fallback.files, vec![TurnFileStat { path: PathBuf::from("a.rs"), adds: 1, dels: 0 }]);
+        let recorded = t.diff_summary_for_turn(turn1_idx).unwrap();
+        assert_eq!(recorded.pre_tree.as_deref(), Some("bbbb"));
+
+        // Fork snapshot at Turn 0 leaves parent untouched and settles/cleans state.
+        let fork0 = t.fork_snapshot(0, 42, "Forked".into(), "Claude").unwrap();
+        assert_eq!(fork0.id, 42);
+        assert_eq!(fork0.title.as_ref(), "Forked");
+        assert_eq!(fork0.blocks.len(), turn1_idx);
+        assert_eq!(fork0.work_mode, WorkMode::Plan);
+        assert_eq!(fork0.turn_checkpoints, vec![(0, "aaaa".into())]);
+        assert!(fork0.turn_diffs.is_empty());
+        assert_eq!(fork0.turn_history.len(), 1);
+        assert!(fork0.session_id.is_none());
+        assert!(fork0.pending_fork_context.as_deref().is_some_and(|c| c.contains("first turn")));
+
+        // Fork at Turn 1 settles running tools and unanswered permissions without mutating parent.
+        let fork1 = t.fork_snapshot(turn1_idx, 43, "Fork 1".into(), "Claude").unwrap();
+        assert!(matches!(&fork1.blocks[turn1_idx + 1], Block::Tool(tc) if tc.status == Status::Failed));
+        assert!(matches!(&fork1.blocks[turn1_idx + 2], Block::Permission(p) if p.chosen.as_deref() == Some("Dismissed")));
+
+        // Truncate to Turn 1 reverts Turn 1 cleanly while keeping Turn 0.
+        let reverted = t.truncate_to_turn(turn1_idx).unwrap();
+        assert_eq!(reverted, "second turn");
+        assert_eq!(t.blocks.len(), turn1_idx);
+        assert_eq!(t.turn_checkpoints, vec![(0, "aaaa".into())]);
+        assert!(t.turn_diffs.is_empty());
+        assert_eq!(t.turn_history.len(), 1);
+        assert_eq!(t.turn_history[0].ended_at, 2_000);
+        assert!(t.session_id.is_none());
+        assert!(t.state == ThreadState::Idle);
+        assert!(t.pending_fork_context.as_deref().is_some_and(|c| c.contains("first turn")));
+
+        // Unloaded guard
+        t.unloaded = true;
+        assert!(t.truncate_to_turn(0).is_none());
+        assert!(t.fork_snapshot(0, 99, "X".into(), "Claude").is_none());
+        t.unloaded = false;
+
+        // Truncating to Turn 0 clears blocks, turn_history, and pending_fork_context.
+        assert_eq!(t.truncate_to_turn(0).as_deref(), Some("first turn"));
+        assert!(t.blocks.is_empty());
+        assert!(t.turn_history.is_empty());
+        assert!(t.pending_fork_context.is_none());
+    }
+
+    #[test]
+    fn tool_kind_is_scoped_to_current_turn() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.submit("read file", "read file".into(), false);
+        t.apply(Event::Tool {
+            id: "1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        assert_eq!(t.tool_kind("1"), Some(Kind::Read));
+
+        // New turn reuses tool_call_id "1": prior turn's Read must not leak before Tool arrives.
+        t.submit("edit file", "edit file".into(), false);
+        assert_eq!(t.tool_kind("1"), None);
+
+        t.apply(Event::Tool {
+            id: "1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Edit),
+                status: Some(Status::Running),
+                ..Default::default()
+            },
+        });
+        assert_eq!(t.tool_kind("1"), Some(Kind::Edit));
     }
 }
 

@@ -268,7 +268,7 @@ impl Workspace {
             .pl(px(6.))
             .pr_1()
             .gap(px(2.))
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(8.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
             .rounded(px(8.))

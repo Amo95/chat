@@ -178,6 +178,7 @@ struct Item {
 fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
     vec![
         ("New Thread", Glyph::Compose.into(), Box::new(NewThread)),
+        ("Quick Composer", Glyph::Compose.into(), Box::new(OpenQuickComposer)),
         (
             "New Thread in Worktree",
             Glyph::Graph.into(),
@@ -216,6 +217,10 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             Box::new(ShowChanges),
         ),
         ("Show Files", Glyph::Files.into(), Box::new(ShowFiles)),
+        ("Show Companion Repos", Glyph::Link.into(), Box::new(ShowCompanions)),
+        ("Dev Servers: Open", Glyph::Play.into(), Box::new(OpenDevServers)),
+        ("Dev Servers: Start All", Glyph::Play.into(), Box::new(StartAllDevServers)),
+        ("Dev Servers: Stop All", Glyph::Stop.into(), Box::new(StopAllDevServers)),
         (
             "Toggle Threads Sidebar",
             IconName::PanelLeft.into(),
@@ -242,6 +247,16 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             "Preferences",
             IconName::Settings.into(),
             Box::new(OpenPreferences),
+        ),
+        (
+            "Switch Build / Plan mode",
+            Glyph::Brain.into(),
+            Box::new(ToggleWorkMode),
+        ),
+        (
+            "Toggle Monospace-First UI",
+            Glyph::FileType.into(),
+            Box::new(ToggleMonospaceUi),
         ),
         (
             "Prototypes",
@@ -995,7 +1010,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .px(px(5.))
                     .py(px(1.))
-                    .rounded(px(4.))
+                    .rounded(px(colors.corner(4.)))
                     .bg(rgb(colors.background))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -1010,7 +1025,7 @@ impl Workspace {
                 .mx_1()
                 .px_2()
                 .gap(px(8.))
-                .rounded(px(6.))
+                .rounded(px(colors.corner(6.)))
                 .cursor_pointer()
                 .when(i == selected, |s| s.bg(rgb(colors.selected)))
                 .when(i != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
@@ -1104,7 +1119,7 @@ impl Workspace {
                     .px(px(8.))
                     .gap(px(5.))
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded(px(colors.corner(6.)))
                     .cursor_pointer()
                     .text_size(px(crate::theme::scaled_ui(11.5)))
                     .when(active, |s| {
@@ -1135,7 +1150,7 @@ impl Workspace {
                     .h(px(22.))
                     .px(px(8.))
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded(px(colors.corner(6.)))
                     .cursor_pointer()
                     .text_size(px(crate::theme::scaled_ui(11.5)))
                     .when(active, |s| {
@@ -1202,10 +1217,10 @@ impl Workspace {
                     .key_context("Launcher")
                     .w(px(560.))
                     .max_h(px(460.))
-                    .bg(rgb(colors.popover))
+                    .map(|s| colors.frosted(s, colors.popover_bg(), px(colors.corner(10.))))
                     .border_1()
                     .border_color(rgb(colors.popover_border))
-                    .rounded(px(10.))
+                    .rounded(px(colors.corner(10.)))
                     .shadow_lg()
                     .overflow_hidden()
                     .debug_selector(|| "launcher".into())
@@ -1278,7 +1293,7 @@ fn legend_chip(colors: Palette, keys: &'static str, label_text: &'static str) ->
             div()
                 .px(px(4.))
                 .py(px(1.))
-                .rounded(px(4.))
+                .rounded(px(colors.corner(4.)))
                 .bg(rgb(colors.background))
                 .border_1()
                 .border_color(rgb(colors.row_border))
@@ -1409,5 +1424,17 @@ mod tests {
         assert_eq!(LauncherCategory::All.cycle(1), LauncherCategory::Threads);
         assert_eq!(LauncherCategory::Git.cycle(1), LauncherCategory::All);
         assert_eq!(LauncherCategory::All.cycle(-1), LauncherCategory::Git);
+    }
+
+    #[test]
+    fn includes_opencode_mode_and_theme_entries() {
+        let items = super::commands();
+        assert!(items.iter().any(|item| item.name == "Switch Build / Plan mode"));
+        assert!(items.iter().any(|item| item.name == "Toggle Monospace-First UI"));
+        assert!(
+            crate::settings::ThemePreset::ALL
+                .iter()
+                .any(|preset| *preset == crate::settings::ThemePreset::OpenCode && preset.label() == "OpenCode")
+        );
     }
 }

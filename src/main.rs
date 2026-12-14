@@ -1,7 +1,10 @@
+mod accessibility;
 mod agent;
 mod canvas;
 mod codebase_index;
+mod companion;
 mod context_pack;
+mod dev_server;
 mod editors;
 mod icons;
 mod git;
@@ -46,6 +49,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", ShowFiles, None),
         KeyBinding::new("cmd-4", ShowBudget, None),
         KeyBinding::new("cmd-5", ShowSkills, None),
+        KeyBinding::new("cmd-6", ShowCompanions, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("ctrl-j", ToggleTerminal, None),
         KeyBinding::new("ctrl-j", ToggleTerminal, Some("Composer > Input")),
@@ -113,6 +117,24 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", FoundDown, Some("FileFind > Input")),
         KeyBinding::new("escape", CloseFileFind, Some("FileFind > Input")),
         KeyBinding::new("cmd-k", OpenLauncher, None),
+        KeyBinding::new("cmd-shift-k", OpenQuickComposer, None),
+        KeyBinding::new("cmd-shift-space", OpenQuickComposer, None),
+        KeyBinding::new("enter", QuickComposerSubmit, Some("QuickComposer > Input")),
+        KeyBinding::new("cmd-enter", QuickComposerSubmitBackground, Some("QuickComposer > Input")),
+        KeyBinding::new(
+            "shift-enter",
+            gpui_component::input::Enter { secondary: true },
+            Some("QuickComposer > Input"),
+        ),
+        KeyBinding::new("escape", QuickComposerDismiss, Some("QuickComposer")),
+        KeyBinding::new("escape", QuickComposerDismiss, Some("QuickComposer > Input")),
+        KeyBinding::new("escape", QuickComposerDismiss, Some("QuickComposerPicker > Input")),
+        KeyBinding::new("enter", QuickComposerPickerAccept, Some("QuickComposerPicker > Input")),
+        KeyBinding::new("up", QuickComposerPickerUp, Some("QuickComposerPicker > Input")),
+        KeyBinding::new("down", QuickComposerPickerDown, Some("QuickComposerPicker > Input")),
+        KeyBinding::new("up", QuickComposerPickerUp, Some("QuickComposer")),
+        KeyBinding::new("down", QuickComposerPickerDown, Some("QuickComposer")),
+        KeyBinding::new("enter", QuickComposerPickerAccept, Some("QuickComposer")),
         KeyBinding::new("cmd-t", OpenThemePicker, Some("Launcher")),
         KeyBinding::new("cmd-t", OpenThemePicker, Some("Launcher > Input")),
         KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
@@ -151,6 +173,7 @@ fn main() {
                     name: "File".into(),
                     items: vec![
                         MenuItem::action("New Thread", NewThread),
+                        MenuItem::action("Quick Composer…", OpenQuickComposer),
                         MenuItem::action("Add Project…", AddProject),
                         MenuItem::action("Open Terminal", OpenTerminal),
                         MenuItem::separator(),
@@ -167,9 +190,13 @@ fn main() {
                         MenuItem::action("Files", ShowFiles),
                         MenuItem::action("Token Budget", ShowBudget),
                         MenuItem::action("Skills", ShowSkills),
+                        MenuItem::action("Companion Repos", ShowCompanions),
                         MenuItem::separator(),
                         MenuItem::action("Toggle Threads", ToggleThreads),
                         MenuItem::action("Toggle Side Panel", ToggleSide),
+                        MenuItem::separator(),
+                        MenuItem::action("Switch Build / Plan Mode", ToggleWorkMode),
+                        MenuItem::action("Toggle Monospace-First UI", ToggleMonospaceUi),
                         MenuItem::separator(),
                         MenuItem::action("Next Tab", NextTab),
                         MenuItem::action("Previous Tab", PreviousTab),

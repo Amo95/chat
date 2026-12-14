@@ -25,10 +25,21 @@ pub struct ContextPack {
     pub est_tokens: u64,
 }
 
-static PACK_CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<String>), ContextPack>>> = OnceLock::new();
+type PackCacheKey = (PathBuf, Option<String>, Option<(u64, u32)>);
 
-fn cache() -> &'static Mutex<HashMap<(PathBuf, Option<String>), ContextPack>> {
+static PACK_CACHE: OnceLock<Mutex<HashMap<PackCacheKey, ContextPack>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<PackCacheKey, ContextPack>> {
     PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear cached [`ContextPack`] entries for `root`.
+pub fn invalidate_cache(root: &Path) {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(p, _, _), _| {
+        p != root && fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) != canon
+    });
 }
 
 /// Build a fresh [`ContextPack`] for `root` by inspecting top-level manifests,
@@ -38,11 +49,12 @@ pub fn build_context_pack(root: &Path) -> ContextPack {
     build_context_pack_with_head(root, head_sha)
 }
 
-/// Return a cached [`ContextPack`] for `(root, head_sha)`, building and storing
-/// it on cache miss or whenever git `HEAD` changes.
+/// Return a cached [`ContextPack`] for `(root, head_sha, docs_mtime)`, building and storing
+/// it on cache miss or whenever git `HEAD` or index doc mtimes change.
 pub fn cached_context_pack(root: &Path) -> ContextPack {
     let head_sha = read_head_sha(root);
-    let key = (root.to_path_buf(), head_sha.clone());
+    let docs_mtime = crate::codebase_index::latest_docs_mtime_key(root);
+    let key = (root.to_path_buf(), head_sha.clone(), docs_mtime);
     if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
         return hit;
     }
@@ -186,7 +198,16 @@ fn build_context_pack_with_head(root: &Path, head_sha: Option<String>) -> Contex
         out.push_str(&top_section);
     }
 
-    let index_excerpt = crate::codebase_index::load_docs_excerpt(root, MAX_INDEX_EXCERPT_BYTES);
+    let docs_stale = crate::codebase_index::resolved_docs_dir_if_present(root).is_some()
+        && matches!(
+            crate::codebase_index::cached_evaluate_project_sync(root).verdict,
+            crate::codebase_index::IndexVerdict::Stale { .. }
+        );
+    let index_excerpt = if docs_stale {
+        None
+    } else {
+        crate::codebase_index::load_docs_excerpt(root, MAX_INDEX_EXCERPT_BYTES)
+    };
     let commands_budget = MAX_SUMMARY_BYTES
         .saturating_sub(index_excerpt.as_ref().map_or(0, |s| s.len() + 1));
 
@@ -1232,5 +1253,61 @@ anyhow = "1"
         let before = summary.clone();
         append_project_memories(&mut summary, &memories, before.len());
         assert_eq!(summary, before);
+    }
+
+    #[test]
+    fn context_pack_suppresses_stale_docs_and_refreshes_on_docs_mtime() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempDir::new("stale-docs-suppression");
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        let doc_time = SystemTime::now() - Duration::from_secs(60);
+        let newer_time = SystemTime::now() - Duration::from_secs(10);
+
+        dir.write("Cargo.toml", "[package]\nname = \"stale-check\"\n");
+        for i in 0..10 {
+            let rel = format!("src/mod_{i}.rs");
+            dir.write(&rel, "pub fn initial() {}\n");
+            let file = fs::OpenOptions::new().write(true).open(dir.path().join(&rel)).unwrap();
+            file.set_modified(old_time).unwrap();
+        }
+        dir.write(
+            ".codebase-indexer/docs/architecture.md",
+            "# Architecture\nInitial fresh docs marker.\n",
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(".codebase-indexer/docs/architecture.md"))
+            .unwrap()
+            .set_modified(doc_time)
+            .unwrap();
+
+        let fresh = cached_context_pack(dir.path());
+        assert!(fresh.summary.contains("Initial fresh docs marker."));
+
+        // Modify 5 source files so docs become Stale (>= 5 changed files), then invalidate cache.
+        for i in 0..5 {
+            let rel = format!("src/mod_{i}.rs");
+            dir.write(&rel, "pub fn changed() {}\n");
+            let file = fs::OpenOptions::new().write(true).open(dir.path().join(&rel)).unwrap();
+            file.set_modified(newer_time).unwrap();
+        }
+        crate::codebase_index::invalidate_cache(dir.path());
+
+        let stale = cached_context_pack(dir.path());
+        assert!(
+            !stale.summary.contains("Initial fresh docs marker."),
+            "stale index docs should be suppressed from ContextPack: {}",
+            stale.summary
+        );
+        assert!(!stale.summary.contains("Index docs ("));
+
+        // Updating docs changes `docs_mtime`, so cached_context_pack misses and reloads fresh docs.
+        dir.write(
+            ".codebase-indexer/docs/architecture.md",
+            "# Architecture\nRefreshed docs marker.\n",
+        );
+        let refreshed = cached_context_pack(dir.path());
+        assert!(refreshed.summary.contains("Refreshed docs marker."));
     }
 }

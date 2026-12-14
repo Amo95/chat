@@ -837,11 +837,169 @@ pub fn create_tree_checkpoint(root: &Path) -> Result<String, String> {
 /// Restore the index and working tree to a previously captured tree SHA
 /// without modifying `HEAD`.
 pub fn restore_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), String> {
+    let sha = validate_tree_sha(tree_sha)?;
+    run(root, &["read-tree", "--reset", "-u", sha])?;
+    Ok(())
+}
+
+fn validate_tree_sha(tree_sha: &str) -> Result<&str, String> {
     let sha = tree_sha.trim();
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("\"{sha}\" isn't a valid tree SHA."));
     }
-    run(root, &["read-tree", "--reset", "-u", sha])?;
+    Ok(sha)
+}
+
+/// Compute per-file `(path, adds, dels)` stats between two Git tree SHAs without
+/// modifying `HEAD`, the real index, or the working tree.
+pub fn diff_tree_numstat(
+    root: &Path,
+    pre_sha: &str,
+    post_sha: &str,
+) -> Result<Vec<(PathBuf, u64, u64)>, String> {
+    let pre = validate_tree_sha(pre_sha)?;
+    let post = validate_tree_sha(post_sha)?;
+    if pre == post {
+        return Ok(Vec::new());
+    }
+    let out = run(root, &["diff-tree", "-r", "--numstat", "-z", pre, post])?;
+    Ok(parse_numstat(&out)
+        .into_iter()
+        .map(|(p, stat)| {
+            let (adds, dels) = stat.map_or((0, 0), |(a, d)| (a as u64, d as u64));
+            (p, adds, dels)
+        })
+        .collect())
+}
+
+/// Read a file's contents from a Git tree SHA without touching the working tree.
+/// Returns `Ok(None)` if the path did not exist in that tree, or `Err` on an
+/// invalid repository, tree SHA, or path.
+pub fn read_tree_file(
+    root: &Path,
+    tree_sha: &str,
+    rel_path: &Path,
+) -> Result<Option<String>, String> {
+    let sha = validate_tree_sha(tree_sha)?;
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!("Invalid relative tree path: {}", rel_path.display()));
+    }
+    run(root, &["cat-file", "-e", &format!("{sha}^{{tree}}")])?;
+    let rel_str = rel_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => None,
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_str.is_empty() {
+        return Ok(None);
+    }
+    let spec = format!("{sha}:{rel_str}");
+    let output = command(root)
+        .args(["show", &spec])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Restore the working tree to `pre_sha` using a temporary `GIT_INDEX_FILE`
+/// so neither `HEAD` nor the real `.git/index` is modified, and remove any
+/// newly added files or empty parent directories created after `pre_sha`.
+pub fn restore_tree_checkpoint_clean(root: &Path, pre_sha: &str) -> Result<(), String> {
+    let pre = validate_tree_sha(pre_sha)?;
+    run(root, &["cat-file", "-e", &format!("{pre}^{{tree}}")])?;
+
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let temp_index = std::env::temp_dir().join(format!(
+        "chat-restore-{}-{}.idx",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    struct TempIndexGuard(PathBuf);
+    impl Drop for TempIndexGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TempIndexGuard(temp_index.clone());
+
+    checked(
+        command(root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["add", "-A"])
+            .output(),
+    )?;
+    let post_out = checked(
+        command(root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .arg("write-tree")
+            .output(),
+    )?;
+    let post_sha = String::from_utf8_lossy(&post_out).trim().to_owned();
+    if pre == post_sha {
+        return Ok(());
+    }
+
+    checked(
+        command(root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["read-tree", "--reset", "-u", pre])
+            .output(),
+    )?;
+
+    let added = run(
+        root,
+        &["diff-tree", "-r", "--name-only", "--diff-filter=A", "-z", pre, &post_sha],
+    )?;
+    for bytes in added.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let rel = path(bytes);
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                ) || c.as_os_str() == ".git"
+            })
+        {
+            continue;
+        }
+        let abs = root.join(&rel);
+        if let Ok(meta) = abs.symlink_metadata() {
+            if meta.file_type().is_dir() {
+                let _ = std::fs::remove_dir(&abs);
+            } else {
+                let _ = std::fs::remove_file(&abs);
+            }
+        }
+        let mut dir = abs.parent();
+        while let Some(parent) = dir {
+            if parent == root || !parent.starts_with(root) {
+                break;
+            }
+            if std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+            dir = parent.parent();
+        }
+    }
     Ok(())
 }
 
@@ -1699,5 +1857,96 @@ mod tests {
         )
         .unwrap();
         assert!(!wt_dir.exists());
+    }
+
+    #[test]
+    fn diff_tree_numstat_read_tree_file_and_clean_restore() {
+        let r = Repo::new();
+        r.write("a.txt", "one\ntwo\n");
+        std::fs::create_dir_all(r.0.join("sub")).unwrap();
+        r.write("sub/keep.txt", "keep\n");
+        r.stage("a.txt");
+        r.stage("sub/keep.txt");
+        r.commit();
+        let head_before = String::from_utf8_lossy(&run(&r.0, &["rev-parse", "HEAD"]).unwrap())
+            .trim()
+            .to_owned();
+
+        let pre = create_tree_checkpoint(&r.0).unwrap();
+        assert_eq!(diff_tree_numstat(&r.0, &pre, &pre).unwrap(), Vec::new());
+
+        // Simulate agent turn: modify tracked file, add new nested file and binary file.
+        r.write("a.txt", "one\nTWO\nthree\n");
+        std::fs::create_dir_all(r.0.join("new_dir/nested")).unwrap();
+        r.write("new_dir/nested/created.rs", "fn hi() {}\nfn bye() {}\n");
+        std::fs::write(r.0.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        let post = create_tree_checkpoint(&r.0).unwrap();
+
+        let stats = diff_tree_numstat(&r.0, &pre, &post).unwrap();
+        assert_eq!(stats.len(), 3);
+        assert!(stats.contains(&(PathBuf::from("a.txt"), 2, 1)));
+        assert!(stats.contains(&(PathBuf::from("new_dir/nested/created.rs"), 2, 0)));
+        assert!(stats.contains(&(PathBuf::from("blob.bin"), 0, 0)));
+
+        assert_eq!(read_tree_file(&r.0, &pre, Path::new("a.txt")).unwrap().as_deref(), Some("one\ntwo\n"));
+        assert_eq!(read_tree_file(&r.0, &pre, Path::new("new_dir/nested/created.rs")).unwrap(), None);
+        assert_eq!(
+            read_tree_file(&r.0, &post, Path::new("new_dir/nested/created.rs")).unwrap().as_deref(),
+            Some("fn hi() {}\nfn bye() {}\n")
+        );
+        assert!(read_tree_file(&r.0, "deadbeef", Path::new("a.txt")).is_err());
+        assert!(read_tree_file(&r.0, &pre, Path::new("../escape")).is_err());
+
+        // Clean restore removes post-checkpoint added files & empty dirs without touching .git or HEAD.
+        restore_tree_checkpoint_clean(&r.0, &pre).unwrap();
+        assert_eq!(std::fs::read_to_string(r.0.join("a.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(r.0.join("sub/keep.txt")).unwrap(), "keep\n");
+        assert!(!r.0.join("new_dir/nested/created.rs").exists());
+        assert!(!r.0.join("new_dir").exists());
+        assert!(!r.0.join("blob.bin").exists());
+        assert!(r.0.join(".git").is_dir());
+        assert_eq!(
+            String::from_utf8_lossy(&run(&r.0, &["rev-parse", "HEAD"]).unwrap()).trim(),
+            head_before
+        );
+    }
+
+    #[test]
+    fn clean_restore_preserves_partial_staging_and_pre_checkpoint_untracked_files() {
+        let r = Repo::new();
+        r.write("a.txt", "head\n");
+        r.stage("a.txt");
+        r.commit();
+
+        // Set up partial staging (MM a.txt) and pre-checkpoint untracked file (?? notes.txt).
+        r.write("a.txt", "staged\n");
+        r.stage("a.txt");
+        r.write("a.txt", "worktree-before\n");
+        r.write("notes.txt", "pre-checkpoint-note\n");
+
+        let status_before = String::from_utf8_lossy(&run(&r.0, &["status", "--porcelain"]).unwrap()).into_owned();
+        assert_eq!(status_before, "MM a.txt\n?? notes.txt\n");
+        let pre = create_tree_checkpoint(&r.0).unwrap();
+
+        // Simulate agent turn modifying worktree, editing untracked notes, and creating new file.
+        r.write("a.txt", "agent-mutated\n");
+        r.write("notes.txt", "agent-mutated-note\n");
+        std::fs::create_dir_all(r.0.join("agent_dir")).unwrap();
+        r.write("agent_dir/extra.txt", "extra\n");
+
+        restore_tree_checkpoint_clean(&r.0, &pre).unwrap();
+
+        assert_eq!(std::fs::read_to_string(r.0.join("a.txt")).unwrap(), "worktree-before\n");
+        assert_eq!(std::fs::read_to_string(r.0.join("notes.txt")).unwrap(), "pre-checkpoint-note\n");
+        assert!(!r.0.join("agent_dir/extra.txt").exists());
+        assert!(!r.0.join("agent_dir").exists());
+        assert_eq!(
+            String::from_utf8_lossy(&run(&r.0, &["show", ":a.txt"]).unwrap()),
+            "staged\n"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run(&r.0, &["status", "--porcelain"]).unwrap()),
+            status_before
+        );
     }
 }

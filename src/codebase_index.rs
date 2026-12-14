@@ -1,16 +1,16 @@
 //! Native zero-token project eligibility gate, signal-first L0/L1/L2 extractor,
 //! query-ranked context packer, and unified diff summarizer.
 
-use crate::context_pack::{clamp_summary, read_head_sha, truncate_utf8};
+use crate::context_pack::{cached_context_pack, clamp_summary, read_head_sha, truncate_utf8};
 use ignore::WalkBuilder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -55,8 +55,13 @@ const STOPWORDS: &[&str] = &[
 
 const STALE_CHANGED_THRESHOLD: usize = 5;
 const MAX_CACHE_ENTRIES: usize = 128;
+const MAX_L0_CACHE_ENTRIES: usize = 8_192;
+const MAX_CACHED_CODE_BYTES: u64 = 256 * 1024;
 const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 3200;
+const MAX_INDEX_PROMPT_BYTES: usize = 4200;
+const MAX_INDEX_MANIFEST_BYTES: usize = 1000;
+const MAX_L0_SKELETON_BYTES: usize = 2400;
 const MAX_SESSION_NOTES: usize = 5;
 const MAX_NOTES_BYTES: usize = 900;
 
@@ -108,12 +113,12 @@ fn repo_slug(root: &Path) -> String {
     format!("{name}-{}", &digest[..8])
 }
 
-fn resolve_store_base(root: &Path) -> PathBuf {
+fn resolve_store_base_with_home(root: &Path, indexer_home: Option<&Path>) -> PathBuf {
     let local = root.join(".codebase-indexer");
     if local.join("docs").is_dir() || local.join("notes.jsonl").is_file() {
         return local;
     }
-    if let Some(home) = indexer_home_from_env() {
+    if let Some(home) = indexer_home {
         let ext = home.join("repos").join(repo_slug(root));
         if ext.join("docs").is_dir() || ext.join("notes.jsonl").is_file() {
             return ext;
@@ -122,8 +127,37 @@ fn resolve_store_base(root: &Path) -> PathBuf {
     local
 }
 
+fn resolve_store_base(root: &Path) -> PathBuf {
+    let home = indexer_home_from_env();
+    resolve_store_base_with_home(root, home.as_deref())
+}
+
 fn resolve_docs_dir(root: &Path) -> PathBuf {
     resolve_store_base(root).join("docs")
+}
+
+/// Return the resolved docs directory for `root` if it exists and contains at least one index doc.
+pub fn resolved_docs_dir_if_present(root: &Path) -> Option<PathBuf> {
+    let dir = resolve_docs_dir(root);
+    (!existing_doc_paths(&dir).is_empty()).then_some(dir)
+}
+
+fn external_docs_target_dir_with_home(root: &Path, indexer_home: Option<&Path>) -> PathBuf {
+    let local = root.join(".codebase-indexer").join("docs");
+    if local.is_dir() {
+        return local;
+    }
+    if let Some(home) = indexer_home {
+        return home.join("repos").join(repo_slug(root)).join("docs");
+    }
+    local
+}
+
+/// Return `.codebase-indexer/docs` if it already exists on disk, otherwise the external
+/// `~/.codebase-indexer/repos/<slug>/docs` target so clean companion repos are not dirtied.
+pub fn external_docs_target_dir(root: &Path) -> PathBuf {
+    let home = indexer_home_from_env();
+    external_docs_target_dir_with_home(root, home.as_deref())
 }
 
 fn read_notes_file(path: &Path) -> Vec<TacticalNote> {
@@ -264,8 +298,19 @@ struct WalkedFile {
 
 type CacheKey = (PathBuf, Option<String>, Option<u64>);
 
+#[derive(Clone)]
+struct CachedFileL0 {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    bytes: u64,
+    raw_tokens: usize,
+    l0: Arc<str>,
+    code: Option<Arc<str>>,
+}
+
 static REPORT_CACHE: OnceLock<Mutex<HashMap<CacheKey, IndexReport>>> = OnceLock::new();
 static IN_FLIGHT: OnceLock<Mutex<HashSet<CacheKey>>> = OnceLock::new();
+static L0_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFileL0>>> = OnceLock::new();
 
 fn report_cache() -> &'static Mutex<HashMap<CacheKey, IndexReport>> {
     REPORT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -275,24 +320,35 @@ fn in_flight() -> &'static Mutex<HashSet<CacheKey>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Clear cached index evaluations for `root` (called when git watcher detects working-tree changes).
-pub fn invalidate_cache(root: &Path) {
-    let mut guard = report_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|(p, _, _), _| p != root);
+fn l0_file_cache() -> &'static Mutex<HashMap<PathBuf, CachedFileL0>> {
+    L0_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn latest_docs_mtime_secs(root: &Path) -> Option<u64> {
+/// Clear cached index evaluations for `root` (called when git watcher detects working-tree changes).
+pub fn invalidate_cache(root: &Path) {
+    {
+        let mut guard = report_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(p, _, _), _| p != root);
+    }
+    crate::context_pack::invalidate_cache(root);
+}
+
+fn latest_docs_mtime(root: &Path) -> Option<SystemTime> {
     let docs_dir = resolve_docs_dir(root);
     existing_doc_paths(&docs_dir)
         .iter()
-        .filter_map(|p| {
-            fs::metadata(p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-        })
+        .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
         .max()
+}
+
+pub(crate) fn latest_docs_mtime_key(root: &Path) -> Option<(u64, u32)> {
+    latest_docs_mtime(root)
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn latest_docs_mtime_secs(root: &Path) -> Option<u64> {
+    latest_docs_mtime_key(root).map(|(secs, _)| secs)
 }
 
 /// Adaptive changed-file budget before an index reaches 100% drift and needs re-indexing.
@@ -576,7 +632,166 @@ pub fn index_prompt(root: &Path, report: &IndexReport) -> String {
         "- Keep each doc concise and do not generate HTML or savings reports."
     ));
 
-    clamp_summary(out, MAX_PROMPT_BYTES)
+    let remaining = MAX_INDEX_PROMPT_BYTES.saturating_sub(out.len());
+    if remaining >= 120 {
+        let pack = cached_context_pack(root);
+        let summary = pack.summary.trim();
+        if !summary.is_empty() {
+            let header = "\n\nProject context:\n";
+            let budget = remaining.min(MAX_INDEX_MANIFEST_BYTES);
+            if let Some(body_budget) = budget.checked_sub(header.len())
+                && body_budget >= 40
+            {
+                let clipped = clamp_summary(summary.to_string(), body_budget);
+                if !clipped.is_empty() {
+                    out.push_str(header);
+                    out.push_str(&clipped);
+                }
+            }
+        }
+    }
+
+    let remaining = MAX_INDEX_PROMPT_BYTES.saturating_sub(out.len());
+    if remaining >= 120
+        && let Some(skeleton) =
+            build_l0_skeleton(root, remaining.saturating_sub(2).min(MAX_L0_SKELETON_BYTES))
+    {
+        out.push_str("\n\n");
+        out.push_str(&skeleton);
+    }
+
+    clamp_summary(out, MAX_INDEX_PROMPT_BYTES)
+}
+
+fn is_entry_file_name(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    matches!(
+        file_name,
+        "main.rs"
+            | "lib.rs"
+            | "mod.rs"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "main.py"
+            | "__init__.py"
+            | "main.go"
+            | "app.rs"
+            | "app.ts"
+            | "app.tsx"
+    )
+}
+
+/// Build a bounded zero-token L0 symbol/directory skeleton for `index_prompt`.
+fn build_l0_skeleton(root: &Path, max_bytes: usize) -> Option<String> {
+    if max_bytes < 80 {
+        return None;
+    }
+    let walked = walk_source_files(root);
+    if walked.is_empty() {
+        return None;
+    }
+
+    let mut by_dir: BTreeMap<&str, Vec<&WalkedFile>> = BTreeMap::new();
+    for wf in &walked {
+        let dir = wf.rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+        by_dir.entry(dir).or_default().push(wf);
+    }
+
+    let mut dirs_sorted: Vec<(&str, Vec<&WalkedFile>)> = by_dir.into_iter().collect();
+    dirs_sorted.sort_by(|(da, _), (db, _)| {
+        let depth_a = if *da == "." { 0 } else { da.matches('/').count() + 1 };
+        let depth_b = if *db == "." { 0 } else { db.matches('/').count() + 1 };
+        depth_a.cmp(&depth_b).then_with(|| da.cmp(db))
+    });
+
+    for (_, files) in &mut dirs_sorted {
+        files.sort_by(|a, b| {
+            is_entry_file_name(&b.rel_path)
+                .cmp(&is_entry_file_name(&a.rel_path))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    }
+
+    let mut out = format!("Codebase L0 skeleton ({} source files):\n", walked.len());
+
+    let mut dirs_line = String::from("Dirs: ");
+    let mut dirs_omitted = 0usize;
+    for (idx, (dir, files)) in dirs_sorted.iter().enumerate() {
+        let label = if *dir == "." {
+            format!(". ({})", files.len())
+        } else {
+            format!("{dir}/ ({})", files.len())
+        };
+        let sep = if idx == 0 { "" } else { ", " };
+        if dirs_line.len() + sep.len() + label.len() + 24 > max_bytes.min(280) {
+            dirs_omitted = dirs_sorted.len() - idx;
+            break;
+        }
+        dirs_line.push_str(sep);
+        dirs_line.push_str(&label);
+    }
+    if dirs_omitted > 0 {
+        dirs_line.push_str(&format!(", +{dirs_omitted} more"));
+    }
+    dirs_line.push('\n');
+    if out.len() + dirs_line.len() <= max_bytes {
+        out.push_str(&dirs_line);
+    }
+
+    let max_per_dir = dirs_sorted.iter().map(|(_, f)| f.len()).max().unwrap_or(0);
+    let mut included = 0usize;
+    let total_files = walked.len();
+    'outer: for round in 0..max_per_dir {
+        for (_, files) in &dirs_sorted {
+            let Some(wf) = files.get(round) else {
+                continue;
+            };
+            let decls: Vec<String> = load_or_cache_source(wf, false)
+                .map(|(_, l0, _)| {
+                    l0.lines()
+                        .skip(1)
+                        .filter(|line| !line.starts_with("USE:["))
+                        .take(6)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let line = if decls.is_empty() {
+                format!("- {}\n", wf.rel_path)
+            } else {
+                let joined = decls.join(", ");
+                let clipped = if joined.len() > 140 {
+                    format!("{}...", truncate_utf8(&joined, 137))
+                } else {
+                    joined
+                };
+                format!("- {}: {clipped}\n", wf.rel_path)
+            };
+
+            let reserve = if included + 1 < total_files { 28 } else { 0 };
+            if out.len() + line.len() + reserve > max_bytes {
+                break 'outer;
+            }
+            out.push_str(&line);
+            included += 1;
+        }
+    }
+
+    let omitted = total_files.saturating_sub(included);
+    if omitted > 0 {
+        let tail = format!("- ... (+{omitted} more files)\n");
+        if out.len() + tail.len() <= max_bytes {
+            out.push_str(&tail);
+        }
+    }
+
+    Some(clamp_summary(out, max_bytes))
 }
 
 /// Build a lean, bounded prompt to incrementally update `.codebase-indexer/docs/`.
@@ -597,6 +812,18 @@ pub fn update_prompt(root: &Path, report: &IndexReport) -> String {
         let short = &sha[..sha.len().min(12)];
         out.push_str(&format!("HEAD: {short}\n"));
     }
+    if !report.changed_sample.is_empty() {
+        let more = report.changed_files.saturating_sub(report.changed_sample.len());
+        let suffix = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "Changed files: {}{suffix}\n",
+            report.changed_sample.join(", ")
+        ));
+    }
     out.push_str(concat!(
         "Guidelines:\n",
         "- Read existing files in `.codebase-indexer/docs/` first.\n",
@@ -606,14 +833,49 @@ pub fn update_prompt(root: &Path, report: &IndexReport) -> String {
     ));
 
     let remaining = MAX_PROMPT_BYTES.saturating_sub(out.len());
-    if remaining >= 200
-        && let Some(diff_summary) = summarize_git_diff(root, remaining.min(1400))
-    {
-        out.push('\n');
-        out.push_str(&diff_summary);
+    if remaining >= 200 {
+        if let Some(diff_summary) = summarize_git_diff(root, remaining.min(1400)) {
+            out.push('\n');
+            out.push_str(&diff_summary);
+        } else if let Some(commit_summary) =
+            summarize_committed_changes_since_docs(root, remaining.min(900))
+        {
+            out.push('\n');
+            out.push_str(&commit_summary);
+        }
     }
 
     clamp_summary(out, MAX_PROMPT_BYTES)
+}
+
+fn summarize_committed_changes_since_docs(root: &Path, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || !root.ancestors().any(|a| a.join(".git").exists()) {
+        return None;
+    }
+    let latest_doc_mtime = latest_docs_mtime(root)?;
+    let since_arg = chrono::DateTime::<chrono::Utc>::from(latest_doc_mtime).to_rfc3339();
+    let out = git_cmd(root)
+        .args([
+            "log",
+            &format!("--since={since_arg}"),
+            "--stat",
+            "--oneline",
+            "--no-color",
+            "-n",
+            "15",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let summary = format!("Committed changes since last index:\n{trimmed}");
+    Some(clamp_summary(summary, max_bytes))
 }
 
 /// Extract L0 structure (imports + declarations) for a single source file.
@@ -692,6 +954,96 @@ pub fn extract_l1(rel_path: &str, code: &str) -> String {
     lines.join("\n")
 }
 
+fn load_or_cache_source(wf: &WalkedFile, require_valid_utf8: bool) -> Option<(Arc<str>, Arc<str>, usize)> {
+    if wf.bytes > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    let meta = fs::metadata(&wf.abs_path).ok()?;
+    let bytes_len = meta.len();
+    if bytes_len > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    let mtime_key = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()));
+
+    if let Some((mtime_secs, mtime_nanos)) = mtime_key {
+        let hit = {
+            let guard = l0_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&wf.abs_path).and_then(|entry| {
+                (entry.mtime_secs == mtime_secs
+                    && entry.mtime_nanos == mtime_nanos
+                    && entry.bytes == bytes_len
+                    && entry.l0.lines().next() == Some(wf.rel_path.as_str()))
+                .then(|| entry.clone())
+            })
+        };
+        if let Some(entry) = hit {
+            if let Some(code) = entry.code {
+                return Some((code, entry.l0, entry.raw_tokens));
+            }
+            let bytes = fs::read(&wf.abs_path).ok()?;
+            if bytes.contains(&0) {
+                return None;
+            }
+            if require_valid_utf8 && std::str::from_utf8(&bytes).is_err() {
+                return None;
+            }
+            let code_cow = String::from_utf8_lossy(&bytes);
+            let code: Arc<str> = Arc::from(code_cow.as_ref());
+            return Some((code, entry.l0, entry.raw_tokens));
+        }
+    }
+
+    let bytes = fs::read(&wf.abs_path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    if require_valid_utf8 && std::str::from_utf8(&bytes).is_err() {
+        return None;
+    }
+    let code_cow = String::from_utf8_lossy(&bytes);
+    let raw_tokens = estimate_tokens(&code_cow);
+    let l0: Arc<str> = Arc::from(extract_l0(&wf.rel_path, &code_cow));
+    let code: Arc<str> = Arc::from(code_cow.as_ref());
+
+    if let Some((mtime_secs, mtime_nanos)) = mtime_key {
+        let cached_code = (bytes_len <= MAX_CACHED_CODE_BYTES).then(|| Arc::clone(&code));
+        let mut guard = l0_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_L0_CACHE_ENTRIES && !guard.contains_key(&wf.abs_path) {
+            guard.clear();
+        }
+        guard.insert(
+            wf.abs_path.clone(),
+            CachedFileL0 {
+                mtime_secs,
+                mtime_nanos,
+                bytes: bytes_len,
+                raw_tokens,
+                l0: Arc::clone(&l0),
+                code: cached_code,
+            },
+        );
+    }
+
+    Some((code, l0, raw_tokens))
+}
+
+/// Walk `root` and warm the in-memory per-file L0 cache for every valid UTF-8/non-binary
+/// source file up to `MAX_SOURCE_FILE_BYTES`, returning the count of indexed source files.
+pub fn warm_l0_index(root: &Path) -> usize {
+    let walked = walk_source_files(root);
+    let mut indexed = 0usize;
+    for wf in walked {
+        if load_or_cache_source(&wf, true).is_some() {
+            indexed += 1;
+        }
+    }
+    indexed
+}
+
 /// Lexically rank gitignored source files against `query` and pack top entries within `token_budget`.
 pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: usize) -> String {
     if token_budget == 0 || max_files == 0 || query.trim().is_empty() {
@@ -706,8 +1058,8 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
 
     struct ScoredCandidate {
         rel_path: String,
-        code: String,
-        l0: String,
+        code: Arc<str>,
+        l0: Arc<str>,
         score: f64,
         raw_tokens: usize,
     }
@@ -716,18 +1068,9 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
     let mut scored = Vec::new();
 
     for wf in walked {
-        if wf.bytes > MAX_SOURCE_FILE_BYTES {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&wf.abs_path) else {
+        let Some((code, l0, raw_tokens)) = load_or_cache_source(&wf, false) else {
             continue;
         };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let code = String::from_utf8_lossy(&bytes).into_owned();
-        let raw_tokens = estimate_tokens(&code);
-        let l0 = extract_l0(&wf.rel_path, &code);
         let Some(score) = lexical_score(&q_lower, &terms, &wf.rel_path, &l0, &code, raw_tokens)
         else {
             continue;
@@ -755,7 +1098,7 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
 
     struct PackedEntry {
         rel_path: String,
-        code: String,
+        code: Arc<str>,
         layer: &'static str,
         text: String,
     }
@@ -766,16 +1109,16 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
             .iter()
             .map(|e| PackedEntry {
                 rel_path: e.rel_path.clone(),
-                code: String::new(),
+                code: Arc::clone(&e.code),
                 layer: e.layer,
                 text: e.text.clone(),
             })
             .collect();
         attempt.push(PackedEntry {
             rel_path: cand.rel_path.clone(),
-            code: String::new(),
+            code: Arc::clone(&cand.code),
             layer: "L0",
-            text: cand.l0.clone(),
+            text: cand.l0.to_string(),
         });
 
         let rendered = render_packed_entries(
@@ -789,7 +1132,7 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
                 rel_path: cand.rel_path,
                 code: cand.code,
                 layer: "L0",
-                text: cand.l0,
+                text: cand.l0.to_string(),
             });
         } else if entries.is_empty() {
             // Even the top-ranked file's L0 exceeded token_budget: clip lines until it fits.
@@ -1015,12 +1358,41 @@ pub fn summarize_git_diff(root: &Path, max_bytes: usize) -> Option<String> {
     }
 }
 
-/// Load a compact pointer and key architecture/patterns lines from `.codebase-indexer/docs/`.
+fn format_docs_dir_label(root: &Path, docs_dir: &Path) -> String {
+    if docs_dir == root.join(".codebase-indexer").join("docs") {
+        return ".codebase-indexer/docs/".to_string();
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Ok(rel) = docs_dir.strip_prefix(&home)
+    {
+        let rel_str = rel.to_string_lossy();
+        let trimmed = rel_str.trim_matches('/');
+        return if trimmed.is_empty() {
+            "~/".to_string()
+        } else {
+            format!("~/{trimmed}/")
+        };
+    }
+    let raw = docs_dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    format!("{trimmed}/")
+}
+
+/// Load a compact pointer and key architecture/patterns lines from resolved index docs.
 pub fn load_docs_excerpt(root: &Path, max_bytes: usize) -> Option<String> {
+    let home = indexer_home_from_env();
+    load_docs_excerpt_with_home(root, max_bytes, home.as_deref())
+}
+
+fn load_docs_excerpt_with_home(
+    root: &Path,
+    max_bytes: usize,
+    indexer_home: Option<&Path>,
+) -> Option<String> {
     if max_bytes == 0 {
         return None;
     }
-    let docs_dir = root.join(".codebase-indexer").join("docs");
+    let docs_dir = resolve_store_base_with_home(root, indexer_home).join("docs");
     if !docs_dir.is_dir() {
         return None;
     }
@@ -1034,10 +1406,11 @@ pub fn load_docs_excerpt(root: &Path, max_bytes: usize) -> Option<String> {
         return None;
     }
 
-    let mut out = format!("Index docs (.codebase-indexer/docs/): {}\n", present.join(", "));
-    let pointer_tip = "Note: read `.codebase-indexer/docs/` before broad repo scans.\n";
+    let label = format_docs_dir_label(root, &docs_dir);
+    let mut out = format!("Index docs ({label}): {}\n", present.join(", "));
+    let pointer_tip = format!("Note: read `{label}` before broad repo scans.\n");
     if out.len() + pointer_tip.len() <= max_bytes {
-        out.push_str(pointer_tip);
+        out.push_str(&pointer_tip);
     }
 
     let priority = [
@@ -1088,31 +1461,49 @@ pub fn load_docs_excerpt(root: &Path, max_bytes: usize) -> Option<String> {
     }
 }
 
-/// Deterministic code-aware token estimator matching `context_packer.py` splitting rules.
+/// Deterministic code-aware BPE-calibrated token estimator.
+/// Groups consecutive punctuation runs and blends structural token count with byte-length (~4 bytes/token).
 pub fn estimate_tokens(text: &str) -> usize {
-    let mut count = 0usize;
+    if text.trim().is_empty() {
+        return 0;
+    }
+
+    let mut structural = 0usize;
     let mut in_word = false;
+    let mut punct_run = 0usize;
+
+    let flush_punct = |run: &mut usize, count: &mut usize| {
+        if *run > 0 {
+            *count += (*run).div_ceil(3);
+            *run = 0;
+        }
+    };
 
     for ch in text.chars() {
         if ch.is_whitespace() {
             if in_word {
-                count += 1;
+                structural += 1;
                 in_word = false;
             }
+            flush_punct(&mut punct_run, &mut structural);
         } else if is_split_punct(ch) {
             if in_word {
-                count += 1;
+                structural += 1;
                 in_word = false;
             }
-            count += 1;
+            punct_run += 1;
         } else {
+            flush_punct(&mut punct_run, &mut structural);
             in_word = true;
         }
     }
     if in_word {
-        count += 1;
+        structural += 1;
     }
-    count
+    flush_punct(&mut punct_run, &mut structural);
+
+    let byte_est = text.len().div_ceil(4);
+    structural.saturating_add(byte_est).div_ceil(2).max(1)
 }
 
 fn is_split_punct(ch: char) -> bool {
@@ -1509,6 +1900,18 @@ fn push_query_term(current: &mut String, seen: &mut HashSet<String>, terms: &mut
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn lexical_score(
     q_lower: &str,
     terms: &[String],
@@ -1517,37 +1920,33 @@ fn lexical_score(
     code: &str,
     raw_tokens: usize,
 ) -> Option<f64> {
-    let path_lower = rel_path.to_ascii_lowercase();
-    let l0_lower = l0.to_ascii_lowercase();
-    let code_lower = code.to_ascii_lowercase();
-
     let mut score = 0.0_f64;
     let mut strong_hit = false;
     let mut code_term_hits = 0usize;
 
     for term in terms {
-        if path_lower.contains(term) {
+        if contains_ascii_ci(rel_path, term) {
             score += 4.0;
             strong_hit = true;
         }
-        if l0_lower.contains(term) {
+        if contains_ascii_ci(l0, term) {
             score += 2.5;
             strong_hit = true;
         }
-        if code_lower.contains(term) {
+        if contains_ascii_ci(code, term) {
             score += 1.0;
             code_term_hits += 1;
         }
     }
 
     if !q_lower.is_empty() {
-        if code_lower.contains(q_lower) {
+        if contains_ascii_ci(code, q_lower) {
             score += 6.0;
             if terms.is_empty() {
                 strong_hit = true;
             }
         }
-        if path_lower.contains(q_lower) {
+        if contains_ascii_ci(rel_path, q_lower) {
             score += 8.0;
             strong_hit = true;
         }
@@ -2562,5 +2961,237 @@ pub fn process(items: &[i32]) -> i32 {
         assert!(section.contains("Fresh note about m_1"));
         assert!(!section.contains("Stale note about modified m_0"));
         assert!(!repo_slug(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn l0_cache_warms_hits_preserves_across_invalidate_and_self_invalidates_on_mtime() {
+        let dir = TempDir::new("l0-cache");
+        let old_time = SystemTime::now() - Duration::from_secs(30);
+        dir.write("src/alpha.rs", "pub fn alpha_token() -> usize { 1 }\n");
+        dir.set_mtime("src/alpha.rs", old_time);
+
+        // Large (> 256 KiB) file caches L0 + raw_tokens without retaining source `code`.
+        let mut large_code = String::from("pub fn large_bucket() {}\n");
+        large_code.push_str(&"// padding line for large file test\n".repeat(7_600));
+        assert!(large_code.len() > MAX_CACHED_CODE_BYTES as usize);
+        dir.write("src/large.rs", &large_code);
+        dir.set_mtime("src/large.rs", old_time);
+
+        // Binary file with NUL byte is excluded from L0 index.
+        let bin_path = dir.path().join("src/bin_blob.rs");
+        fs::write(&bin_path, b"pub fn nope() {}\0\x01\x02").unwrap();
+
+        let count = warm_l0_index(dir.path());
+        assert_eq!(count, 2);
+
+        let alpha_abs = dir.path().join("src/alpha.rs");
+        let large_abs = dir.path().join("src/large.rs");
+        {
+            let guard = l0_file_cache().lock().unwrap();
+            let alpha_entry = guard.get(&alpha_abs).expect("alpha should be cached");
+            assert!(alpha_entry.code.is_some());
+            assert!(alpha_entry.l0.contains("FN:alpha_token"));
+
+            let large_entry = guard.get(&large_abs).expect("large should be cached");
+            assert!(large_entry.code.is_none());
+            assert!(large_entry.l0.contains("FN:large_bucket"));
+        }
+
+        let packed_before = pack_context(dir.path(), "alpha_token", 200, 3);
+        assert!(packed_before.contains("src/alpha.rs"));
+        assert!(packed_before.contains("alpha_token"));
+
+        let packed_large = pack_context(dir.path(), "large_bucket", 200, 3);
+        assert!(packed_large.contains("src/large.rs"));
+
+        // `invalidate_cache` must NOT clear the self-invalidating mtime-keyed L0 cache.
+        invalidate_cache(dir.path());
+        {
+            let guard = l0_file_cache().lock().unwrap();
+            assert!(guard.contains_key(&alpha_abs));
+        }
+
+        // Updating content + mtime invalidates the entry on next pack_context.
+        dir.write(
+            "src/alpha.rs",
+            "pub fn beta_renamed_symbol() -> usize { 42 }\n",
+        );
+        dir.set_mtime("src/alpha.rs", SystemTime::now());
+        let packed_after = pack_context(dir.path(), "beta_renamed_symbol", 200, 3);
+        assert!(packed_after.contains("src/alpha.rs"));
+        assert!(packed_after.contains("beta_renamed_symbol"));
+    }
+
+    #[test]
+    fn external_docs_dir_resolution_and_excerpt_header() {
+        let dir = TempDir::new("ext-docs-repo");
+        let ext_home = TempDir::new("ext-docs-home");
+        dir.write("src/lib.rs", "pub fn demo() {}\n");
+
+        let target = external_docs_target_dir_with_home(dir.path(), Some(ext_home.path()));
+        let expected_ext = ext_home
+            .path()
+            .join("repos")
+            .join(repo_slug(dir.path()))
+            .join("docs");
+        assert_eq!(target, expected_ext);
+
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            target.join("architecture.md"),
+            "# Architecture\nExternal non-polluting companion index.\n",
+        )
+        .unwrap();
+
+        let excerpt = load_docs_excerpt_with_home(dir.path(), 600, Some(ext_home.path()))
+            .expect("external docs excerpt should load");
+        assert!(excerpt.contains("External non-polluting companion index."));
+        assert!(!excerpt.contains("Index docs (.codebase-indexer/docs/):"));
+        assert!(excerpt.contains(&format!("{}/", target.display())));
+
+        // Once local `.codebase-indexer/docs/` exists, it takes precedence.
+        dir.write(
+            ".codebase-indexer/docs/architecture.md",
+            "# Architecture\nLocal repo docs.\n",
+        );
+        assert_eq!(
+            external_docs_target_dir_with_home(dir.path(), Some(ext_home.path())),
+            dir.path().join(".codebase-indexer").join("docs")
+        );
+        let local_excerpt = load_docs_excerpt_with_home(dir.path(), 600, Some(ext_home.path()))
+            .expect("local docs excerpt should load");
+        assert!(local_excerpt.contains("Index docs (.codebase-indexer/docs/):"));
+        assert!(local_excerpt.contains("Local repo docs."));
+    }
+
+    #[test]
+    fn index_prompt_prepacks_manifest_and_bounded_l0_skeleton() {
+        let dir = TempDir::new("index-prepack");
+        dir.write("Cargo.toml", "[package]\nname = \"demo-index\"\n");
+        dir.write(
+            "src/lib.rs",
+            "pub struct Engine {}\npub fn start_engine() {}\n",
+        );
+        for d in 0..8 {
+            for i in 0..10 {
+                dir.write(
+                    &format!("src/mod_{d}/file_{i}.rs"),
+                    &format!("pub struct Item_{d}_{i} {{}}\npub fn run_{d}_{i}() {{}}\n"),
+                );
+            }
+        }
+
+        let report = evaluate_project(dir.path());
+        assert_eq!(report.verdict, IndexVerdict::Eligible { supplement: false });
+
+        let skeleton = build_l0_skeleton(dir.path(), MAX_L0_SKELETON_BYTES)
+            .expect("skeleton should be generated");
+        assert!(skeleton.len() <= MAX_L0_SKELETON_BYTES);
+        assert!(skeleton.contains("Dirs:"));
+        assert!(skeleton.contains("src/lib.rs"));
+        assert!(skeleton.contains("STRUCT:Engine"));
+
+        let prompt = index_prompt(dir.path(), &report);
+        assert!(prompt.len() <= MAX_INDEX_PROMPT_BYTES);
+        assert!(prompt.contains("Project context:"));
+        assert!(prompt.contains("Project: demo-index"));
+        assert!(prompt.contains("Stack: Rust/Cargo"));
+        assert!(prompt.contains("Codebase L0 skeleton"));
+        assert!(prompt.contains("STRUCT:Engine"));
+        assert!(prompt.contains("FN:start_engine"));
+    }
+
+    #[test]
+    fn update_prompt_includes_changed_sample_and_committed_changes_when_working_tree_clean() {
+        let dir = TempDir::new("update-committed");
+        init_git(dir.path());
+
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        let old_rfc3339 = chrono::DateTime::<chrono::Utc>::from(old_time).to_rfc3339();
+        for i in 0..25 {
+            let rel = format!("src/mod_{i}.rs");
+            dir.write(&rel, "pub fn initial() {}\n");
+            dir.set_mtime(&rel, old_time);
+        }
+        run_git(dir.path(), &["add", "."]);
+        let init_commit = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["commit", "-m", "initial import"])
+            .stdin(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_DATE", &old_rfc3339)
+            .env("GIT_COMMITTER_DATE", &old_rfc3339)
+            .output()
+            .unwrap();
+        assert!(init_commit.status.success());
+
+        let doc_time = SystemTime::now() - Duration::from_secs(60);
+        dir.write(".codebase-indexer/docs/architecture.md", "# Arch\n");
+        dir.set_mtime(".codebase-indexer/docs/architecture.md", doc_time);
+
+        // Commit 5 changed files so working tree is completely clean.
+        for i in 0..5 {
+            dir.write(&format!("src/mod_{i}.rs"), "pub fn committed_change() {}\n");
+        }
+        run_git(dir.path(), &["add", "src/"]);
+        run_git(dir.path(), &["commit", "-m", "refactor five modules"]);
+
+        assert!(summarize_git_diff(dir.path(), 1400).is_none());
+
+        let report = evaluate_project(dir.path());
+        assert_eq!(
+            report.verdict,
+            IndexVerdict::Stale {
+                docs_count: 1,
+                changed_files: 5
+            }
+        );
+
+        let prompt = update_prompt(dir.path(), &report);
+        assert!(prompt.len() <= MAX_PROMPT_BYTES);
+        assert!(prompt.contains("Changed files: src/mod_0.rs, src/mod_1.rs, src/mod_2.rs, src/mod_3.rs, src/mod_4.rs"));
+        assert!(prompt.contains("Committed changes since last index:"));
+        assert!(prompt.contains("refactor five modules"));
+    }
+
+    #[test]
+    fn estimate_tokens_stays_close_to_bpe_on_punctuation_heavy_code() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("   \n\t "), 0);
+
+        let rust_sig = "pub fn foo(a: &str, b: usize) -> Result<(), Error> { Ok(()) }";
+        let est = estimate_tokens(rust_sig);
+        // 59 bytes (~15 BPE tokens); old per-punct splitter gave 27 tokens.
+        assert!((12..=21).contains(&est), "unexpected token estimate {est} for `{rust_sig}`");
+
+        let nested_punct = "foo({[()]}); bar::baz::<Vec<(u8, u16)>>()?;";
+        let nested_est = estimate_tokens(nested_punct);
+        // 42 bytes (~12-16 BPE tokens); old splitter gave 27 tokens.
+        assert!(
+            (10..=18).contains(&nested_est),
+            "unexpected token estimate {nested_est} for `{nested_punct}`"
+        );
+    }
+
+    #[test]
+    fn contains_ascii_ci_matches_case_insensitively_without_allocating() {
+        assert!(contains_ascii_ci("PubFnTokenBucket", ""));
+        assert!(contains_ascii_ci("PubFnTokenBucket", "tokenbucket"));
+        assert!(contains_ascii_ci("src/Rate_Limiter.rs", "rate_limiter"));
+        assert!(contains_ascii_ci("café_Handler", "café_handler"));
+        assert!(!contains_ascii_ci("café_Handler", "CAFÉ_handler"));
+        assert!(!contains_ascii_ci("abc", "abcd"));
+        assert!(!contains_ascii_ci("TokenBucket", "auth"));
+
+        let score = lexical_score(
+            "tokenbucket",
+            &["tokenbucket".to_string()],
+            "src/Bucket.rs",
+            "STRUCT:TokenBucket",
+            "pub struct TokenBucket {}",
+            10,
+        );
+        assert!(score.is_some());
     }
 }

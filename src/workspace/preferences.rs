@@ -182,7 +182,7 @@ fn picker_sized(
         .pl(px(10.))
         .pr(px(8.))
         .gap_2()
-        .rounded(px(6.))
+        .rounded(px(colors.corner(6.)))
         .border_1()
         .border_color(rgb(colors.border))
         .cursor_pointer()
@@ -305,6 +305,29 @@ impl Workspace {
             self.settings.mono_font_size,
             cx,
         );
+    }
+
+    pub(super) fn set_monospace_ui(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.monospace_ui = enabled;
+        let _ = self.settings.save();
+        crate::theme::set_monospace_ui(enabled, cx);
+        cx.notify();
+    }
+
+    fn monospace_ui_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        row().child(
+            div()
+                .debug_selector(|| "pref-monospace-ui".into())
+                .child(
+                    Switch::new("pref-monospace-ui")
+                        .checked(self.settings.monospace_ui)
+                        .on_click(move |on, _, cx| {
+                            let on = *on;
+                            let _ = this.update(cx, |s, cx| s.set_monospace_ui(on, cx));
+                        }),
+                ),
+        )
     }
 
     pub(super) fn apply_theme(&self, window: &Window, cx: &mut Context<Self>) {
@@ -533,7 +556,7 @@ impl Workspace {
         let mini_workspace = row()
             .w_full()
             .h(px(54.))
-            .rounded(px(6.))
+            .rounded(px(preview.corner(6.)))
             .overflow_hidden()
             .bg(preview.surface_bg())
             .border_1()
@@ -653,7 +676,7 @@ impl Workspace {
             .w(px(206.))
             .p(px(8.))
             .gap(px(7.))
-            .rounded(px(9.))
+            .rounded(px(colors.corner(9.)))
             .bg(rgb(card_bg))
             .border_1()
             .border_color(rgb(card_border))
@@ -807,7 +830,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.))
+                    .rounded(px(colors.corner(5.)))
                     .border_1()
                     .border_color(rgb(colors.border))
                     .font_family(mono())
@@ -1627,12 +1650,12 @@ impl Workspace {
                                             .child(status_badge.0),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                                    .text_color(rgb(colors.muted))
-                                    .child("Override global AGENTS.md and CLAUDE.md bans so threads in Chat can run git commit, git push, and gh pr commands when you ask."),
-                            ),
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(12.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .child("Override global AGENTS.md, CLAUDE.md, and GEMINI.md bans so threads can run feature-this / FT, git commit, git push, and gh pr. Folder rules always apply below."),
+                                ),
                     )
                     .child(
                         div()
@@ -1650,9 +1673,106 @@ impl Workspace {
                 row()
                     .gap(px(6.))
                     .flex_wrap()
-                    .child(pill("Codex · developer_instructions override", enabled))
-                    .child(pill("Claude · systemPrompt.append override", enabled))
-                    .child(pill("Only when explicitly requested", enabled)),
+                    .child(pill("Auto + feature-this: ~/Documents/personal", true))
+                    .child(pill("Add + commit only (no push): ~/Documents/work/codebases", false))
+                    .child(pill("Claude · Codex · Gemini override", enabled)),
+            )
+    }
+
+    fn accessibility_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let trusted = crate::accessibility::is_trusted();
+        let (badge_label, badge_bg, badge_fg) = if trusted {
+            ("Granted", colors.green_tint, colors.green)
+        } else {
+            ("Not granted", colors.amber_tint, colors.amber)
+        };
+        col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .px_4()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(badge_bg))
+                            .child(
+                                icon(crate::icons::Glyph::ShieldCheck)
+                                    .size(px(15.))
+                                    .text_color(rgb(badge_fg)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(14.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("macOS Accessibility"),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(19.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(badge_bg))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(badge_fg))
+                                            .child(badge_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Allows Chat and its workflows to interact with macOS apps and UI automation."),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .when(!trusted, |r| {
+                                r.child(
+                                    Button::new("pref-grant-accessibility")
+                                        .small()
+                                        .primary()
+                                        .label("Grant Access")
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            crate::accessibility::request_access();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("pref-refresh-accessibility")
+                                    .small()
+                                    .ghost()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
     }
 
@@ -2017,8 +2137,10 @@ impl Workspace {
                             .text_color(rgb(colors.quiet)),
                     ),
             )
-            .child(card_section_header(colors, "Git & pull requests"))
+            .child(card_section_header(colors, "Git, PRs & flows"))
             .child(self.git_pr_section(colors, cx))
+            .child(card_section_header(colors, "Computer permissions"))
+            .child(self.accessibility_section(colors, cx))
             .child(card_section_header(colors, "Shell compression (ztk)"))
             .child(self.ztk_section(colors, cx))
             .child(card_section_header(colors, "Design references (Revisit UI)"))
@@ -2302,6 +2424,25 @@ impl Workspace {
         self.settings.shooting_stars == Some(true)
     }
 
+    pub(super) fn glass_on(&self) -> bool {
+        self.settings.glass != Some(false)
+    }
+
+    pub(super) fn set_glass(&mut self, on: bool, window: &Window, cx: &mut Context<Self>) {
+        self.settings.glass = (!on).then_some(false);
+        let _ = self.settings.save();
+        crate::theme::set_glass(on, window, cx);
+        cx.notify();
+    }
+
+    fn glass_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        row().child(Switch::new("glass").checked(self.glass_on()).on_click(move |on, window, cx| {
+            let on = *on;
+            let _ = this.update(cx, |s, cx| s.set_glass(on, window, cx));
+        }))
+    }
+
     pub(super) fn set_shooting_stars(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.shooting_stars = on.then_some(true);
         let _ = self.settings.save();
@@ -2568,7 +2709,7 @@ impl Workspace {
             .w(px(PAGE))
             .p_4()
             .gap_3()
-            .rounded(px(8.))
+            .rounded(px(colors.corner(8.)))
             .bg(rgb(colors.panel))
             .border_1()
             .border_color(rgb(colors.row_border))
@@ -2582,7 +2723,7 @@ impl Workspace {
             .child(
                 div()
                     .p_3()
-                    .rounded(px(6.))
+                    .rounded(px(colors.corner(6.)))
                     .bg(rgb(colors.background))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -2633,6 +2774,13 @@ impl Workspace {
             row(
                 Appearance,
                 "Theme",
+                "Glass",
+                "In dark mode, blur the desktop behind Chat and let it show softly through the sidebar and panes.",
+                self.glass_switch(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Theme",
                 "Snow",
                 "Gentle snowfall across the chat pane with a frosted drift along the composer.",
                 self.snow_switch(cx).into_any_element(),
@@ -2643,6 +2791,13 @@ impl Workspace {
                 "Shooting stars",
                 "Twinkling starfield and occasional shooting stars across the chat pane.",
                 self.shooting_stars_switch(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Fonts",
+                "Monospace-first UI",
+                "Use the code font across the interface for a compact manpage feel.",
+                self.monospace_ui_switch(cx).into_any_element(),
             ),
             row(
                 Appearance,
@@ -2782,7 +2937,7 @@ impl Workspace {
                     .h(px(30.))
                     .px_2()
                     .gap_2()
-                    .rounded(px(6.))
+                    .rounded(px(colors.corner(6.)))
                     .cursor_pointer()
                     .text_color(rgb(if on { colors.text } else { colors.muted }))
                     .when(on, |s| s.bg(rgb(colors.selected)))
@@ -2962,8 +3117,8 @@ impl Workspace {
                             .bg(rgb(colors.background))
                             .border_1()
                             .border_color(rgb(colors.border))
-                            .rounded(px(12.))
-                            .shadow_xl()
+                            .rounded(px(colors.corner(12.)))
+                            .when(!colors.is_opencode(), |s| s.shadow_xl())
                             .overflow_hidden()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(self.prefs_sidebar(searching, cx))

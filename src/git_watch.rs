@@ -36,31 +36,39 @@ fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Whether a change at `path` can show in `git status`.
-fn relevant(repos: &mut [Repo], path: &Path) -> bool {
-    if let Some(repo) = repos.iter_mut().find(|r| path.starts_with(&r.git_dir)) {
+/// Whether a change at `path` can show in `git status`, returning the matched repo root.
+fn relevant_root(repos: &mut [Repo], path: &Path) -> Option<PathBuf> {
+    if let Some(repo) = repos
+        .iter_mut()
+        .filter(|r| path.starts_with(&r.git_dir))
+        .max_by_key(|r| r.git_dir.as_os_str().len())
+    {
         let inner = path.strip_prefix(&repo.git_dir).unwrap_or(path);
         if inner == Path::new("info/exclude") {
             repo.reload();
-            return true;
+            return Some(repo.root.clone());
         }
         // Objects are written before the index or a ref moves, and the move
         // itself is a rename of a `.lock` file onto the real one.
         let first = inner.components().next().and_then(|c| c.as_os_str().to_str());
-        return !matches!(first, Some("objects" | "logs" | "hooks" | "lfs" | "fsmonitor--daemon"))
+        let matters = !matches!(first, Some("objects" | "logs" | "hooks" | "lfs" | "fsmonitor--daemon"))
             && path.extension().is_none_or(|e| e != "lock");
+        return matters.then(|| repo.root.clone());
     }
     // The innermost repository holding the path: a nested one shadows its parent.
-    let Some(repo) = repos.iter_mut().filter(|r| path.starts_with(&r.root)).max_by_key(|r| r.root.as_os_str().len()) else {
-        return false;
-    };
+    let repo = repos.iter_mut().filter(|r| path.starts_with(&r.root)).max_by_key(|r| r.root.as_os_str().len())?;
     if path.file_name().is_some_and(|n| n == ".gitignore") {
         if path.parent() == Some(repo.root.as_path()) {
             repo.reload();
         }
-        return true;
+        return Some(repo.root.clone());
     }
-    !repo.ignore.matched_path_or_any_parents(path, path.is_dir()).is_ignore()
+    (!repo.ignore.matched_path_or_any_parents(path, path.is_dir()).is_ignore()).then(|| repo.root.clone())
+}
+
+#[cfg(test)]
+fn relevant(repos: &mut [Repo], path: &Path) -> bool {
+    relevant_root(repos, path).is_some()
 }
 
 pub struct Watcher {
@@ -71,24 +79,34 @@ pub struct Watcher {
     repos: Arc<Mutex<Vec<Repo>>>,
 }
 impl Watcher {
-    /// The receiver gets a message for every batch of events that matters;
-    /// many may queue up during a build or checkout.
-    pub fn new() -> notify::Result<(Self, mpsc::UnboundedReceiver<()>)> {
+    /// The receiver gets the matched repository root for every batch of events
+    /// that matters (or an empty `PathBuf` if events were dropped); many may
+    /// queue up during a build or checkout.
+    pub fn new() -> notify::Result<(Self, mpsc::UnboundedReceiver<PathBuf>)> {
         let (changes, received) = mpsc::unbounded();
         let repos: Arc<Mutex<Vec<Repo>>> = Arc::default();
         let shared = repos.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let matters = match event {
-                Ok(event) if matches!(event.kind, EventKind::Access(_)) => false,
+            match event {
+                Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
                 Ok(event) => {
                     let mut repos = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    event.paths.iter().any(|p| relevant(&mut repos, p))
+                    let mut matched = Vec::new();
+                    for path in &event.paths {
+                        if let Some(root) = relevant_root(&mut repos, path)
+                            && !matched.contains(&root)
+                        {
+                            matched.push(root);
+                        }
+                    }
+                    for root in matched {
+                        let _ = changes.unbounded_send(root);
+                    }
                 }
                 // Dropped events: look again rather than miss something.
-                Err(_) => true,
-            };
-            if matters {
-                let _ = changes.unbounded_send(());
+                Err(_) => {
+                    let _ = changes.unbounded_send(PathBuf::new());
+                }
             }
         })?;
         Ok((Self { watcher, watched: Vec::new(), wanted: Default::default(), repos }, received))
@@ -146,7 +164,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
     /// Waits for a message, or `false` after a few seconds.
-    fn changed(rx: &mut mpsc::UnboundedReceiver<()>) -> bool {
+    fn changed(rx: &mut mpsc::UnboundedReceiver<PathBuf>) -> bool {
         for _ in 0..50 {
             if rx.try_recv().is_ok() {
                 return true;

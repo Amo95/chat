@@ -11,7 +11,10 @@
 use crate::{
     agent::{LimitStatus, RateLimit, Step},
     missions::{self, Mission},
-    model::{AuditHistorySummary, Block, ContextAuditSnapshot, Project, Thread, ThreadState, TurnRecord},
+    model::{
+        AuditHistorySummary, Block, ContextAuditSnapshot, Project, Thread, ThreadState,
+        TurnDiffSummary, TurnRecord, WorkMode,
+    },
     settings::{self, AgentSpec},
 };
 use rusqlite::{Connection, params};
@@ -82,6 +85,7 @@ fn said(block: &Block) -> Option<&str> {
     match block {
         Block::User(m) => Some(&m.text),
         Block::Text(t) => Some(t),
+        Block::Shell(s) => Some(&s.command),
         _ => None,
     }
 }
@@ -177,6 +181,10 @@ impl Store {
                 thread.active_at = row.active_at;
                 thread.pinned_at = row.pinned_at;
                 thread.disabled_skills = row.disabled_skills;
+                thread.work_mode = row.work_mode;
+                thread.turn_checkpoints = row.turn_checkpoints;
+                thread.turn_diffs = row.turn_diffs;
+                thread.pending_fork_context = row.pending_fork_context;
                 if thread.state.busy() {
                     self.load_blocks(&mut thread);
                     thread.settle(Some(row.saved_at));
@@ -189,12 +197,17 @@ impl Store {
     fn read_threads(&self, project: &str) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
-                    turn_began, created_at, active_at, disabled_skills, pinned_at, saved_at
+                    turn_began, created_at, active_at, disabled_skills, pinned_at, saved_at,
+                    work_mode, turn_checkpoints, turn_diffs, pending_fork_context
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
         let rows = query.query_map([project], |r| {
             let json = |i: usize| r.get::<_, Option<String>>(i);
+            let work_mode = match r.get::<_, Option<String>>(17)?.as_deref() {
+                Some("plan") => WorkMode::Plan,
+                _ => WorkMode::Build,
+            };
             Ok(ThreadRow {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -213,6 +226,10 @@ impl Store {
                 disabled_skills: parse(json(14)?).unwrap_or_default(),
                 pinned_at: r.get(15)?,
                 saved_at: r.get(16)?,
+                work_mode,
+                turn_checkpoints: parse(json(18)?).unwrap_or_default(),
+                turn_diffs: parse(json(19)?).unwrap_or_default(),
+                pending_fork_context: r.get(20)?,
             })
         })?;
         rows.collect()
@@ -343,6 +360,12 @@ impl Store {
                             self.next_id - 1
                         });
                         let blocks = (!t.unloaded).then(|| changed_blocks(t));
+                        let trim_turns = (!t.unloaded && std::mem::take(&mut t.turns_trimmed)).then(|| {
+                            t.turn_history
+                                .iter()
+                                .map(|r| (r.started_at, r.ended_at))
+                                .collect()
+                        });
                         ThreadPlan {
                             id,
                             position: position as i64,
@@ -361,6 +384,14 @@ impl Store {
                             active_at: t.active_at,
                             pinned_at: t.pinned_at,
                             disabled_skills: json(&t.disabled_skills),
+                            work_mode: match t.work_mode {
+                                WorkMode::Build => "build",
+                                WorkMode::Plan => "plan",
+                            },
+                            turn_checkpoints: json(&t.turn_checkpoints),
+                            turn_diffs: json(&t.turn_diffs),
+                            pending_fork_context: t.pending_fork_context.clone(),
+                            trim_turns,
                             blocks,
                             turns: std::mem::take(&mut t.finished),
                             audit: t.latest_audit.take(),
@@ -605,6 +636,10 @@ struct ThreadRow {
     pinned_at: Option<i64>,
     disabled_skills: Vec<PathBuf>,
     saved_at: i64,
+    work_mode: WorkMode,
+    turn_checkpoints: Vec<(usize, String)>,
+    turn_diffs: Vec<TurnDiffSummary>,
+    pending_fork_context: Option<String>,
 }
 
 /// Everything one save writes. Plain data, so it can cross to the thread that
@@ -648,6 +683,11 @@ struct ThreadPlan {
     active_at: Option<i64>,
     pinned_at: Option<i64>,
     disabled_skills: String,
+    work_mode: &'static str,
+    turn_checkpoints: String,
+    turn_diffs: String,
+    pending_fork_context: Option<String>,
+    trim_turns: Option<Vec<(i64, i64)>>,
     /// `None` for a thread whose blocks aren't read in: they stay as they are.
     blocks: Option<BlockChanges>,
     /// Turns finished since the last save.
@@ -690,6 +730,10 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
             write_thread(&tx, project_id, t, plan.saved_at)?;
             write_thread_skill_snapshot(&tx, t)?;
             write_thread_pinned(&tx, t)?;
+            write_thread_opencode_state(&tx, t)?;
+            if let Some(kept_turns) = &t.trim_turns {
+                trim_thread_turns(&tx, t.id, kept_turns)?;
+            }
             for turn in &t.turns {
                 write_turn(&tx, t.id, &project.key, &t.agent, turn)?;
             }
@@ -955,6 +999,47 @@ fn write_thread_pinned(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::
     Ok(())
 }
 
+/// Work mode and per-turn revert/diff metadata added after the original schema.
+/// Kept separate from `write_thread` so legacy JSON migration remains safe.
+fn write_thread_opencode_state(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE threads SET work_mode = ?1, turn_checkpoints = ?2, turn_diffs = ?3, pending_fork_context = ?4 WHERE id = ?5",
+        params![t.work_mode, t.turn_checkpoints, t.turn_diffs, t.pending_fork_context, t.id],
+    )?;
+    Ok(())
+}
+
+fn trim_thread_turns(
+    tx: &rusqlite::Transaction,
+    thread_id: i64,
+    kept: &[(i64, i64)],
+) -> rusqlite::Result<()> {
+    if kept.is_empty() {
+        tx.execute("DELETE FROM turns WHERE thread = ?1", [thread_id])?;
+        return Ok(());
+    }
+    let existing: Vec<(i64, i64, i64)> = {
+        let mut q = tx.prepare_cached(
+            "SELECT id, started_at, ended_at FROM turns WHERE thread = ?1 ORDER BY id",
+        )?;
+        let rows = q.query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut remaining = kept.to_vec();
+    for (row_id, started_at, ended_at) in existing {
+        if let Some(pos) = remaining
+            .iter()
+            .position(|&(s, e)| s == started_at && e == ended_at)
+        {
+            remaining.remove(pos);
+        } else {
+            tx.prepare_cached("DELETE FROM turns WHERE id = ?1")?
+                .execute([row_id])?;
+        }
+    }
+    Ok(())
+}
+
 /// The saved text of `project`'s threads that holds `needle`, ignoring case,
 /// as (thread id, block, text), in order. Opens its own connection, so it can
 /// run off the main thread while saves go on.
@@ -1077,6 +1162,11 @@ fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::Result<Vec<P
                 active_at: s.active_at,
                 pinned_at: None,
                 disabled_skills: "[]".into(),
+                work_mode: "build",
+                turn_checkpoints: "[]".into(),
+                turn_diffs: "[]".into(),
+                pending_fork_context: None,
+                trim_turns: None,
                 blocks: Some(BlockChanges { len: s.blocks.len() as i64, writes }),
                 turns: Vec::new(),
                 audit: None,
@@ -1532,6 +1622,113 @@ mod tests {
         let after_delete = store.load_project_memory(&repo_a, 10).unwrap();
         assert_eq!(after_delete, vec![("fact".into(), "ui".into(), "Uses GPUI".into())]);
         assert_eq!(store.load_project_memory(&repo_b, 10).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opencode_mode_checkpoints_diffs_shell_fts_and_revert_truncation_persist() {
+        use crate::model::{ShellExecution, TurnDiffSummary, TurnFileStat};
+
+        let dir = temp("opencode-state");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+
+        let mut thread = Thread::new(1, 0);
+        thread.title = "OpenCode persistence".into();
+        thread.work_mode = WorkMode::Plan;
+        thread.blocks.push(Block::User(Message { text: "first turn".into(), at: Some(1_000) }));
+        thread.blocks.push(Block::Text("First answer.".into()));
+        thread.blocks.push(Block::TurnEnded { at: 2_000, worked_ms: 1_000 });
+        thread.blocks.push(Block::Shell(ShellExecution {
+            id: 7,
+            command: "cargo check --workspace".into(),
+            cwd: PathBuf::from("/repo"),
+            output: "ok".into(),
+            exit_code: Some(0),
+            running: false,
+            attached_to_agent: true,
+            consumed: false,
+            at: 2_500,
+        }));
+        let turn1_idx = thread.blocks.len();
+        thread.blocks.push(Block::User(Message { text: "second turn revertible".into(), at: Some(3_000) }));
+        thread.blocks.push(Block::Text("Second answer to drop.".into()));
+        thread.blocks.push(Block::TurnEnded { at: 4_000, worked_ms: 1_000 });
+
+        thread.turn_checkpoints = vec![(0, "tree-0".into()), (turn1_idx, "tree-1".into())];
+        thread.turn_diffs = vec![
+            TurnDiffSummary {
+                turn_block: 0,
+                pre_tree: Some("tree-0".into()),
+                post_tree: Some("tree-0-post".into()),
+                files: vec![TurnFileStat { path: PathBuf::from("src/lib.rs"), adds: 5, dels: 2 }],
+            },
+            TurnDiffSummary {
+                turn_block: turn1_idx,
+                pre_tree: Some("tree-1".into()),
+                post_tree: Some("tree-1-post".into()),
+                files: vec![TurnFileStat { path: PathBuf::from("src/other.rs"), adds: 1, dels: 0 }],
+            },
+        ];
+        thread.pending_fork_context = Some("initial fork context".into());
+        let rec0 = TurnRecord { started_at: 1_000, ended_at: 2_000, stop: "finished", ..Default::default() };
+        let rec1 = TurnRecord { started_at: 3_000, ended_at: 4_000, stop: "finished", ..Default::default() };
+        thread.turn_history = vec![rec0.clone(), rec1.clone()];
+        thread.finished = vec![rec0, rec1];
+
+        project.threads.push(thread);
+        let mut projects = [project];
+        save(&mut store, &mut projects, &agents);
+
+        // Reload and verify work_mode, checkpoints, turn_diffs, pending_fork_context, and FTS searchability of Block::Shell.
+        let mut reloaded_store = Store::open_in(&dir).unwrap();
+        let mut next = 0;
+        let mut loaded = reloaded_store.load(&projects[0], &agents, 0, &mut next);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].work_mode, WorkMode::Plan);
+        assert_eq!(loaded[0].turn_checkpoints.len(), 2);
+        assert_eq!(loaded[0].turn_diffs.len(), 2);
+        assert_eq!(loaded[0].turn_diffs[0].files[0].adds, 5);
+        assert_eq!(loaded[0].pending_fork_context.as_deref(), Some("initial fork context"));
+
+        let shell_hits = search(reloaded_store.path(), "", "cargo check").unwrap();
+        assert_eq!(shell_hits.len(), 1);
+        assert_eq!(shell_hits[0].1, 3);
+        assert!(!search(reloaded_store.path(), "", "Second answer to drop").unwrap().is_empty());
+
+        // Load blocks, truncate to turn1_idx, and save again: truncated blocks, FTS entries, and stale turns rows must be removed.
+        reloaded_store.load_blocks(&mut loaded[0]);
+        assert_eq!(loaded[0].turn_history.len(), 2);
+        assert_eq!(loaded[0].truncate_to_turn(turn1_idx).as_deref(), Some("second turn revertible"));
+        let expected_fork_ctx = loaded[0].pending_fork_context.clone();
+        assert!(expected_fork_ctx.as_deref().is_some_and(|c| c.contains("first turn")));
+        let mut projects_after = [Project {
+            id: crate::model::next_project_id(),
+            name: "Chats".into(),
+            path: None,
+            folders: Vec::new(),
+            emoji: String::new(),
+            threads: loaded,
+        }];
+        save(&mut reloaded_store, &mut projects_after, &agents);
+
+        assert!(search(reloaded_store.path(), "", "Second answer to drop").unwrap().is_empty());
+        assert!(search(reloaded_store.path(), "", "second turn revertible").unwrap().is_empty());
+        assert_eq!(search(reloaded_store.path(), "", "cargo check").unwrap().len(), 1);
+
+        let final_store = Store::open_in(&dir).unwrap();
+        let mut next2 = 0;
+        let mut final_threads = final_store.load(&projects_after[0], &agents, 0, &mut next2);
+        assert_eq!(final_threads[0].turn_checkpoints, vec![(0, "tree-0".into())]);
+        assert_eq!(final_threads[0].turn_diffs.len(), 1);
+        assert_eq!(final_threads[0].pending_fork_context, expected_fork_ctx);
+        final_store.load_blocks(&mut final_threads[0]);
+        assert_eq!(final_threads[0].blocks.len(), turn1_idx);
+        assert_eq!(final_threads[0].turn_history.len(), 1);
+        assert_eq!(final_threads[0].turn_history[0].started_at, 1_000);
+        assert_eq!(history(final_store.path()).unwrap().turns.len(), 1);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -386,6 +386,178 @@ impl DiffCache {
 
 thread_local! {
     static DIFF_CACHE: std::cell::RefCell<DiffCache> = std::cell::RefCell::default();
+    static TREE_FILE_CACHE: std::cell::RefCell<TreeFileCache> = std::cell::RefCell::default();
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TreeFileCacheKey {
+    root: PathBuf,
+    tree_sha: String,
+    rel_path: PathBuf,
+}
+
+const TREE_FILE_CACHE_MAX: usize = 128;
+
+#[derive(Default)]
+struct TreeFileCache {
+    entries: std::collections::VecDeque<(TreeFileCacheKey, Result<Option<String>, String>)>,
+}
+
+impl TreeFileCache {
+    fn get(&mut self, key: &TreeFileCacheKey) -> Option<Result<Option<String>, String>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos).expect("matching tree file cache entry");
+        let val = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: TreeFileCacheKey, val: Result<Option<String>, String>) {
+        if self.entries.len() >= TREE_FILE_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, val));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn clean_rel_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_matches_roots(candidate: &Path, target: &Path, roots: &[PathBuf]) -> bool {
+    if candidate == target {
+        return true;
+    }
+    let cand_clean = clean_rel_path(candidate);
+    let targ_clean = clean_rel_path(target);
+    if cand_clean == targ_clean {
+        return true;
+    }
+    for root in roots {
+        if candidate.is_relative() && clean_rel_path(&root.join(&cand_clean)) == targ_clean {
+            return true;
+        }
+        if target.is_relative() && clean_rel_path(&root.join(&targ_clean)) == cand_clean {
+            return true;
+        }
+        if let (Ok(c_rel), Ok(t_rel)) = (candidate.strip_prefix(root), target.strip_prefix(root))
+            && clean_rel_path(c_rel) == clean_rel_path(t_rel)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cached_read_tree_file(
+    root: &Path,
+    tree_sha: &str,
+    rel_path: &Path,
+) -> Result<Option<String>, String> {
+    let rel_path = clean_rel_path(rel_path);
+    let key = TreeFileCacheKey {
+        root: root.to_path_buf(),
+        tree_sha: tree_sha.to_string(),
+        rel_path: rel_path.clone(),
+    };
+    if let Some(hit) = TREE_FILE_CACHE.with_borrow_mut(|cache| cache.get(&key)) {
+        return hit;
+    }
+    let fetched = crate::git::read_tree_file(root, tree_sha, &rel_path);
+    TREE_FILE_CACHE.with_borrow_mut(|cache| cache.insert(key, fetched.clone()));
+    fetched
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedThreadDiff {
+    old: Option<String>,
+    new: String,
+    adds: u64,
+    dels: u64,
+}
+
+fn resolve_thread_diff(
+    thread: &crate::model::Thread,
+    roots: &[PathBuf],
+    path: &Path,
+) -> Option<ResolvedThreadDiff> {
+    resolve_thread_diff_with(thread, roots, path, cached_read_tree_file)
+}
+
+fn resolve_thread_diff_with(
+    thread: &crate::model::Thread,
+    roots: &[PathBuf],
+    path: &Path,
+    read_tree: impl Fn(&Path, &str, &Path) -> Result<Option<String>, String>,
+) -> Option<ResolvedThreadDiff> {
+    if let Some(change) = thread
+        .changes()
+        .into_iter()
+        .find(|c| path_matches_roots(&c.path, path, roots))
+    {
+        return Some(ResolvedThreadDiff {
+            old: change.old,
+            new: change.new,
+            adds: change.adds as u64,
+            dels: change.dels as u64,
+        });
+    }
+
+    for summary in thread.turn_diffs.iter().rev() {
+        let (Some(pre_tree), Some(post_tree)) = (
+            summary.pre_tree.as_deref(),
+            summary.post_tree.as_deref(),
+        ) else {
+            continue;
+        };
+        let candidate_roots: Vec<&PathBuf> = if path.is_absolute() {
+            let mut matched: Vec<&PathBuf> = roots
+                .iter()
+                .filter(|r| path.strip_prefix(r).is_ok())
+                .collect();
+            matched.sort_by_key(|r| std::cmp::Reverse(r.components().count()));
+            matched
+        } else {
+            roots.iter().collect()
+        };
+        for root in candidate_roots {
+            let Some(stat) = summary.files.iter().find(|f| {
+                let rel = clean_rel_path(f.path.strip_prefix(root).unwrap_or(&f.path));
+                path_matches_roots(&rel, path, std::slice::from_ref(root))
+            }) else {
+                continue;
+            };
+            let rel_path = clean_rel_path(stat.path.strip_prefix(root).unwrap_or(&stat.path));
+            let Ok(old_opt) = read_tree(root, pre_tree, &rel_path) else {
+                continue;
+            };
+            let Ok(new_opt) = read_tree(root, post_tree, &rel_path) else {
+                continue;
+            };
+            if old_opt.is_none() && new_opt.is_none() {
+                continue;
+            }
+            return Some(ResolvedThreadDiff {
+                old: old_opt,
+                new: new_opt.unwrap_or_default(),
+                adds: stat.adds,
+                dels: stat.dels,
+            });
+        }
+    }
+    None
 }
 
 fn cached_diff(source_key: &str, old: &str, new: &str) -> Option<Rc<CachedDiff>> {
@@ -748,7 +920,10 @@ impl Workspace {
         let copy_id: ElementId = SharedString::from(format!("copy-file-contents-{}", path.display())).into();
         let copied = md::recently_copied(&copy_id);
         let file_for_copy = file.clone();
-        let edited = self.current_thread().is_some_and(|t| t.changes().iter().any(|c| c.path == path));
+        let diff_roots = self.diff_roots();
+        let edited = self
+            .current_thread()
+            .is_some_and(|t| t.changes().iter().any(|c| path_matches_roots(&c.path, &path, &diff_roots)));
         let count = file.lines.len();
         let key = SharedString::from(format!("file-{}", path.display()));
         let offset = self.sideways_offset(&key);
@@ -1707,13 +1882,35 @@ impl Workspace {
         }
     }
 
+    fn diff_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(tree) = self.git_tree() {
+            roots.push(tree);
+        }
+        for tree in self.git_trees() {
+            if !roots.contains(&tree) {
+                roots.push(tree);
+            }
+        }
+        if let Some(thread) = self.current_thread() {
+            for tree in thread.worktrees.values() {
+                if !roots.contains(tree) {
+                    roots.push(tree.clone());
+                }
+            }
+        }
+        roots
+    }
+
     /// The texts a diff source compares, as its pane shows them.
     pub(super) fn diff_sides(&self, source: &LineSource) -> Option<(String, String)> {
         match source {
             LineSource::File(_) => None,
             LineSource::Diff(path) => {
-                let change = self.current_thread()?.changes().into_iter().find(|c| &c.path == path)?;
-                Some((change.old.unwrap_or_default(), change.new))
+                let thread = self.current_thread()?;
+                let roots = self.diff_roots();
+                let diff = resolve_thread_diff(thread, &roots, path)?;
+                Some((diff.old.unwrap_or_default(), diff.new))
             }
             LineSource::GitDiff(path, staged) => match self.git_diffs.get(&(path.clone(), *staged)) {
                 Some(Ok(crate::git::Diff::Text { old, new })) => Some((old.clone(), new.clone())),
@@ -1754,7 +1951,10 @@ impl Workspace {
     pub(super) fn diff_view(&self, path: PathBuf, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let relative = self.relative(&path);
-        let change = self.current_thread().and_then(|t| t.changes().into_iter().find(|c| c.path == path));
+        let roots = self.diff_roots();
+        let change = self
+            .current_thread()
+            .and_then(|t| resolve_thread_diff(t, &roots, &path));
         let Some(change) = change else {
             return empty(colors, Glyph::FileDiff, relative, "This thread hasn't changed this file.").into_any_element();
         };
@@ -1833,8 +2033,11 @@ fn unstage_hunk(root: &Path, patch: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIFF_CACHE, LineKind, SideBySideRow, build_hunk_patch, cached_diff, diff_lines, diff_span, diff_text, side_by_side_rows};
-    use std::path::Path;
+    use super::{
+        DIFF_CACHE, LineKind, SideBySideRow, build_hunk_patch, cached_diff, diff_lines,
+        diff_span, diff_text, path_matches_roots, resolve_thread_diff_with, side_by_side_rows,
+    };
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     #[test]
@@ -1893,5 +2096,156 @@ mod tests {
     fn build_hunk_patch_formats_unified_patch() {
         let patch = build_hunk_patch(Path::new("src/lib.rs"), "a\nb\nc\n", "a\nB\nc\n", 0).unwrap();
         assert_eq!(patch, "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
+    }
+
+    #[test]
+    fn path_matches_roots_normalizes_relative_and_absolute_paths() {
+        let root = PathBuf::from("/tmp/example-repo");
+        let roots = vec![root.clone()];
+        assert!(path_matches_roots(
+            Path::new("src/lib.rs"),
+            &root.join("src/lib.rs"),
+            &roots
+        ));
+        assert!(path_matches_roots(
+            &root.join("src/lib.rs"),
+            Path::new("./src/lib.rs"),
+            &roots
+        ));
+        assert!(!path_matches_roots(
+            Path::new("src/other.rs"),
+            &root.join("src/lib.rs"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn resolve_thread_diff_matches_normalized_changes_and_falls_back_to_most_recent_turn_diff() {
+        use crate::agent::{FileDiff, Kind, Status};
+        use crate::model::{Block, Thread, ToolCall, TurnDiffSummary, TurnFileStat};
+
+        let root = PathBuf::from("/tmp/repo");
+        let roots = vec![root.clone()];
+        let mut thread = Thread::new(1, 0);
+        thread.blocks.push(Block::Tool(ToolCall {
+            id: "t1".into(),
+            title: "Edit".into(),
+            kind: Kind::Edit,
+            status: Status::Done,
+            diffs: vec![FileDiff {
+                path: PathBuf::from("src/direct.rs"),
+                old: Some("old\n".into()),
+                new: "new\n".into(),
+            }],
+            output: String::new(),
+            locations: Vec::new(),
+        }));
+        thread.turn_diffs.push(TurnDiffSummary {
+            turn_block: 0,
+            pre_tree: Some("111111".into()),
+            post_tree: Some("222222".into()),
+            files: vec![TurnFileStat {
+                path: PathBuf::from("src/shell_edited.rs"),
+                adds: 1,
+                dels: 1,
+            }],
+        });
+        thread.turn_diffs.push(TurnDiffSummary {
+            turn_block: 2,
+            pre_tree: Some("333333".into()),
+            post_tree: Some("444444".into()),
+            files: vec![
+                TurnFileStat {
+                    path: PathBuf::from("src/shell_edited.rs"),
+                    adds: 3,
+                    dels: 2,
+                },
+                TurnFileStat {
+                    path: PathBuf::from("src/created.rs"),
+                    adds: 5,
+                    dels: 0,
+                },
+            ],
+        });
+
+        let reader = |_r: &Path, sha: &str, rel: &Path| -> Result<Option<String>, String> {
+            match (sha, rel.to_str()) {
+                ("333333", Some("src/shell_edited.rs")) => Ok(Some("v1\n".into())),
+                ("444444", Some("src/shell_edited.rs")) => Ok(Some("v2\n".into())),
+                ("333333", Some("src/created.rs")) => Ok(None),
+                ("444444", Some("src/created.rs")) => Ok(Some("brand new\n".into())),
+                _ => Err("unexpected tree read".into()),
+            }
+        };
+
+        // 1. Direct normalized match against thread.changes() (relative in change, absolute query).
+        let direct = resolve_thread_diff_with(&thread, &roots, &root.join("src/direct.rs"), reader)
+            .expect("direct normalized match");
+        assert_eq!(direct.old.as_deref(), Some("old\n"));
+        assert_eq!(direct.new, "new\n");
+
+        // 2. Fallback picks most recent TurnDiffSummary (333333 -> 444444).
+        let fallback = resolve_thread_diff_with(&thread, &roots, &root.join("src/shell_edited.rs"), reader)
+            .expect("turn_diffs fallback");
+        assert_eq!(fallback.old.as_deref(), Some("v1\n"));
+        assert_eq!(fallback.new, "v2\n");
+        assert_eq!((fallback.adds, fallback.dels), (3, 2));
+
+        // 3. New file in TurnDiffSummary keeps old == None.
+        let created = resolve_thread_diff_with(&thread, &roots, Path::new("src/created.rs"), reader)
+            .expect("new file fallback");
+        assert_eq!(created.old, None);
+        assert_eq!(created.new, "brand new\n");
+
+        // 4. Unchanged file returns None.
+        assert!(resolve_thread_diff_with(&thread, &roots, &root.join("src/missing.rs"), reader).is_none());
+    }
+
+    #[test]
+    fn cached_read_tree_file_caches_git_reads_across_frames() {
+        use std::process::Command;
+
+        super::TREE_FILE_CACHE.with_borrow_mut(|c| c.clear());
+        let dir = std::env::temp_dir().join(format!(
+            "chat-panes-tree-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git").current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "before\n").unwrap();
+        let pre = crate::git::create_tree_checkpoint(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        let post = crate::git::create_tree_checkpoint(&dir).unwrap();
+
+        assert_eq!(
+            super::cached_read_tree_file(&dir, &pre, Path::new("a.txt")).unwrap().as_deref(),
+            Some("before\n")
+        );
+        assert_eq!(
+            super::cached_read_tree_file(&dir, &post, Path::new("a.txt")).unwrap().as_deref(),
+            Some("after\n")
+        );
+
+        // Remove the repository directory so any uncached git invocation would fail.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            super::cached_read_tree_file(&dir, &pre, Path::new("a.txt")).unwrap().as_deref(),
+            Some("before\n")
+        );
+        assert_eq!(
+            super::cached_read_tree_file(&dir, &post, Path::new("a.txt")).unwrap().as_deref(),
+            Some("after\n")
+        );
     }
 }

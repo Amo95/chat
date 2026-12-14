@@ -49,11 +49,11 @@ fn bar_button(colors: Palette, id: &'static str, glyph: Option<IconName>, text: 
         .px(px(9.))
         .gap(px(5.))
         .flex_shrink_0()
-        .rounded(px(6.))
+        .rounded(px(colors.corner(6.)))
         .border_1()
-        .border_color(rgb(colors.popover_border))
+        .border_color(rgb(if colors.is_opencode() { colors.border } else { colors.popover_border }))
         .bg(rgb(colors.hover))
-        .shadow_xs()
+        .when(!colors.is_opencode(), |s| s.shadow_xs())
         .text_size(px(crate::theme::scaled_ui(12.5)))
         .text_color(rgb(colors.text))
         .when_some(glyph, |s, g| s.child(icon(g).size(px(13.)).text_color(rgb(colors.muted))))
@@ -131,7 +131,7 @@ impl Workspace {
         self.git_folder().map(|f| self.git_tree_for(&f))
     }
     /// Every checkout the Changes page may show: the project's folders and the worktrees chosen for them.
-    fn git_trees(&self) -> Vec<PathBuf> {
+    pub(super) fn git_trees(&self) -> Vec<PathBuf> {
         let mut trees = self.current_project().roots();
         for folder in trees.clone() {
             let tree = self.git_tree_for(&folder);
@@ -144,6 +144,15 @@ impl Workspace {
     pub(super) fn git_snapshot(&self) -> Option<&git::Snapshot> {
         self.git_snapshots.get(&self.git_tree()?)?.as_ref().ok()
     }
+    /// Focus or open the Changes side panel cleanly without toggling it shut.
+    pub(super) fn open_turn_diff_panel(&mut self, cx: &mut Context<Self>) {
+        self.side = Side::Changes;
+        if self.side_open {
+            cx.notify();
+        } else {
+            self.set_side_open(true, true, cx);
+        }
+    }
     /// Keep the Changes page current: refresh when the file watcher sees
     /// something `git status` would, and whenever the window comes forward, in
     /// case an event was missed. Without a watcher, poll instead.
@@ -152,12 +161,22 @@ impl Workspace {
             Ok((watcher, mut changes)) => {
                 self.git_watch = Some(watcher);
                 cx.spawn(async move |this, cx| {
-                    while changes.next().await.is_some() {
+                    while let Some(first_root) = changes.next().await {
                         // A save, checkout or build is a burst of events: let it
                         // settle a moment and refresh once for all of it.
                         cx.background_executor().timer(Duration::from_millis(150)).await;
-                        while changes.try_recv().is_ok() {}
-                        if this.update(cx, |s, cx| s.refresh_git(cx)).is_err() {
+                        let mut roots = vec![first_root];
+                        while let Ok(next_root) = changes.try_recv() {
+                            if !roots.contains(&next_root) {
+                                roots.push(next_root);
+                            }
+                        }
+                        let res = if roots.iter().any(|r| r.as_os_str().is_empty()) {
+                            this.update(cx, |s, cx| s.refresh_git(cx))
+                        } else {
+                            this.update(cx, |s, cx| s.refresh_git_for_roots(roots, cx))
+                        };
+                        if res.is_err() {
                             break;
                         }
                     }
@@ -199,17 +218,53 @@ impl Workspace {
     /// Read every folder of the project again (each shows its branch), and the
     /// diff in the open tab.
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_inner(None, cx);
+    }
+
+    /// Refresh only the specified repository roots when every target matches
+    /// a currently active root; otherwise fall back to refreshing all roots.
+    pub(super) fn refresh_git_for_roots(&mut self, target_roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if target_roots.is_empty() || target_roots.iter().any(|r| r.as_os_str().is_empty()) {
+            self.refresh_git(cx);
+            return;
+        }
+        self.refresh_git_inner(Some(target_roots), cx);
+    }
+
+    fn refresh_git_inner(&mut self, target_roots: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
         // The watcher that wakes this also catches open files changing.
         self.lsp_sync();
         if self.git_refreshing || self.git_busy {
             self.git_queued = true;
             return;
         }
-        let roots = self.git_trees();
-        if roots.is_empty() {
+        let all_roots = self.git_trees();
+        if all_roots.is_empty() {
             self.sync_git_watch();
             return;
         }
+        let (roots, targeted) = match target_roots {
+            Some(targets) => {
+                let mut matched = Vec::new();
+                let mut all_matched = true;
+                for target in &targets {
+                    if let Some(found) = all_roots.iter().find(|r| same_dir(r, target)) {
+                        if !matched.contains(found) {
+                            matched.push(found.clone());
+                        }
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                if all_matched && !matched.is_empty() {
+                    (matched, true)
+                } else {
+                    (all_roots, false)
+                }
+            }
+            None => (all_roots, false),
+        };
         self.git_refreshing = true;
         self.git_queued = false;
         let revision = self.git_revision;
@@ -223,10 +278,19 @@ impl Workspace {
                 .spawn(async move {
                     let snapshots: Vec<_> = roots.into_iter().map(|root| {
                         crate::codebase_index::invalidate_cache(&root);
+                        crate::companion::invalidate_companion(&root);
                         let snapshot = git::snapshot(&root);
                         (root, snapshot)
                     }).collect();
-                    let diff = selected.map(|(path, staged)| {
+                    let diff = selected.and_then(|(path, staged)| {
+                        let touches_selected = !targeted
+                            || snapshots
+                                .iter()
+                                .filter_map(|(_, s)| s.as_ref().ok())
+                                .any(|s| path.starts_with(&s.root));
+                        if !touches_selected {
+                            return None;
+                        }
                         let found = snapshots.iter().filter_map(|(_, s)| s.as_ref().ok()).find_map(|s| {
                             s.entries
                                 .iter()
@@ -237,7 +301,7 @@ impl Workspace {
                             Some((snapshot, entry)) => git::diff(&snapshot.root, entry, staged),
                             None => Err(format!("Nothing {} in this file now.", if staged { "staged" } else { "unstaged" })),
                         };
-                        ((path, staged), result)
+                        Some(((path, staged), result))
                     });
                     (snapshots, diff)
                 })
@@ -248,6 +312,7 @@ impl Workspace {
                     s.refresh_git(cx);
                     return;
                 }
+                let refreshed_roots: Vec<PathBuf> = snapshots.iter().map(|(r, _)| r.clone()).collect();
                 s.git_snapshots.extend(snapshots);
                 s.refresh_histories(cx);
                 if let Some((key, diff)) = diff {
@@ -259,7 +324,9 @@ impl Workspace {
                 // Commits and edits move open files' marks and blame.
                 s.diff_blame.borrow_mut().clear();
                 for path in s.files.keys().cloned().collect::<Vec<_>>() {
-                    s.load_file_git(path, cx);
+                    if !targeted || refreshed_roots.iter().any(|r| path.starts_with(r)) {
+                        s.load_file_git(path, cx);
+                    }
                 }
                 if s.git_queued {
                     s.refresh_git(cx);
@@ -408,7 +475,7 @@ impl Workspace {
             .h(px(22.))
             .px(px(6.))
             .gap(px(5.))
-            .rounded(px(5.))
+            .rounded(px(colors.corner(5.)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(IconName::Folder).size(px(13.)).text_color(rgb(colors.muted)))
@@ -451,7 +518,7 @@ impl Workspace {
             .h(px(22.))
             .px(px(6.))
             .gap(px(5.))
-            .rounded(px(5.))
+            .rounded(px(colors.corner(5.)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(Glyph::Worktree).size(px(13.)).text_color(rgb(if main { colors.muted } else { colors.blue })))
@@ -568,7 +635,7 @@ impl Workspace {
             .h(px(22.))
             .px(px(6.))
             .gap(px(4.))
-            .rounded(px(5.))
+            .rounded(px(colors.corner(5.)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(Glyph::FileDiff).size(px(13.)).text_color(rgb(colors.muted)))
@@ -836,7 +903,7 @@ impl Workspace {
             .size(px(22.))
             .flex_shrink_0()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(px(colors.corner(5.)))
             .text_color(rgb(colors.muted))
             .child(icon(Glyph::Archive).size(px(13.)))
             .tooltip(move |window, cx| {
@@ -915,7 +982,7 @@ impl Workspace {
                     .pl_2()
                     .pr_1()
                     .gap_2()
-                    .rounded(px(5.))
+                    .rounded(px(colors.corner(5.)))
                     .hover(|s| s.bg(rgb(colors.hover)))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                     .child(
@@ -1060,7 +1127,7 @@ impl Workspace {
                         .mx_1()
                         .px_2()
                         .gap_2()
-                        .rounded(px(5.))
+                        .rounded(px(colors.corner(5.)))
                         .cursor_pointer()
                         .when(active, |s| s.bg(rgb(colors.selected)))
                         .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover))))

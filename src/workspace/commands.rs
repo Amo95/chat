@@ -4,8 +4,12 @@ use gpui_component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, M
 use std::sync::OnceLock;
 
 static PROTOTYPE_COMMAND: OnceLock<(String, String)> = OnceLock::new();
+static FLOW_COMMANDS: OnceLock<[(String, String); 2]> = OnceLock::new();
 
 fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
+    if super::composer_keys::is_shell_input(text) {
+        return None;
+    }
     let prefix = text.get(..cursor)?.strip_prefix('/')?;
     (!prefix.chars().any(char::is_whitespace)).then_some(prefix)
 }
@@ -37,6 +41,9 @@ impl Workspace {
             return vec![];
         }
         let text = input.value();
+        if super::composer_keys::is_shell_input(&text) {
+            return vec![];
+        }
         let Some(prefix) = command_prefix(&text, input.cursor()) else {
             return vec![];
         };
@@ -47,11 +54,24 @@ impl Workspace {
                 crate::canvas::COMMAND_SUMMARY.into(),
             )
         });
+        let flows = FLOW_COMMANDS.get_or_init(|| {
+            [
+                (
+                    "ft".into(),
+                    "Stage, commit, branch from main, push, and raise a PR".into(),
+                ),
+                (
+                    "feature-this".into(),
+                    "Stage, commit, branch from main, push, and raise a PR".into(),
+                ),
+            ]
+        });
         self.current_thread()
             .into_iter()
             .flat_map(|t| &t.commands)
-            .filter(|(name, _)| name != crate::canvas::COMMAND)
+            .filter(|(name, _)| name != crate::canvas::COMMAND && name != "ft" && name != "feature-this")
             .chain(std::iter::once(prototype))
+            .chain(flows.iter())
             .filter(|(name, _)| name.to_lowercase().starts_with(&prefix))
             .collect()
     }
@@ -87,7 +107,11 @@ impl Workspace {
         }
     }
 
-    fn accept_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn is_command_menu_open(&self, window: &Window, cx: &App) -> bool {
+        !self.command_matches(window, cx).is_empty()
+    }
+
+    pub(super) fn accept_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let matches = self.command_matches(window, cx);
         if let Some((name, _)) =
             matches.get(self.command_index.min(matches.len().saturating_sub(1)))
@@ -117,7 +141,7 @@ impl Workspace {
             .id("slash-commands")
             .occlude()
             .p_1()
-            .bg(rgb(colors.popover))
+            .map(|s| colors.frosted(s, colors.popover_bg(), px(10.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
             .rounded(px(10.))
@@ -212,5 +236,11 @@ mod tests {
         assert_eq!(command_prefix("/compact argument", 3), Some("co"));
         assert_eq!(command_prefix("hello /co", 9), None);
         assert_eq!(command_prefix("/compact argument", 17), None);
+    }
+
+    #[test]
+    fn command_prefix_suppressed_in_shell_mode() {
+        assert_eq!(command_prefix("!/review", 8), None);
+        assert_eq!(command_prefix("  !/compact", 11), None);
     }
 }

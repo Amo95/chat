@@ -1183,7 +1183,7 @@ impl Workspace {
         let float = |point: Point<Pixels>, child: AnyElement| {
             deferred(anchored().position(point + gpui::point(px(0.), px(18.))).snap_to_window_with_margin(px(8.)).child(child)).with_priority(1)
         };
-        let surface = || div().bg(rgb(colors.popover)).border_1().border_color(rgb(colors.popover_border)).rounded(px(8.)).shadow_lg();
+        let surface = || colors.frosted(div(), colors.popover_bg(), px(8.)).border_1().border_color(rgb(colors.popover_border)).rounded(px(8.)).shadow_lg();
         Some(
             div()
                 .absolute()

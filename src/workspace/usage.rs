@@ -447,7 +447,7 @@ impl Workspace {
                 .debug_selector(|| "usage-popover".into())
                 .occlude()
                 .w(px(WIDTH))
-                .bg(rgb(colors.popover))
+                .map(|s| colors.frosted(s, colors.popover_bg(), px(8.)))
                 .border_1()
                 .border_color(rgb(colors.popover_border))
                 .rounded(px(8.))

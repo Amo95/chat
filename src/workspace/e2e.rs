@@ -23,6 +23,7 @@ mod queue_tray;
 mod borrowed_launcher;
 mod composer_drafts;
 mod composer_keyboard;
+mod opencode;
 mod prototypes;
 mod remote_companion;
 
@@ -548,7 +549,7 @@ fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
     );
     assert_eq!(
         crate::notify::take_sounds_for_test(),
-        vec![NotificationSound::Glass],
+        vec![NotificationSound::Bloom],
         "active visible thread still plays Done chime by default"
     );
 
@@ -610,7 +611,7 @@ fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
     assert!(posted[0].body.contains("Background build finished."));
     assert_eq!(
         crate::notify::take_sounds_for_test(),
-        vec![NotificationSound::Glass]
+        vec![NotificationSound::Bloom]
     );
     let toast_sel: &'static str =
         Box::leak(format!("notification-toast-{first_id}").into_boxed_str());
@@ -634,6 +635,7 @@ fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
                 id: 99,
                 tool: "bash".into(),
                 title: "Run deploy script".into(),
+                kind: Some(crate::agent::Kind::Execute),
                 answers: vec![crate::agent::Answer {
                     id: "allow".into(),
                     name: "Allow".into(),
@@ -651,7 +653,7 @@ fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
     assert!(attn[0].body.contains("Needs permission: Run deploy script"));
     assert_eq!(
         crate::notify::take_sounds_for_test(),
-        vec![NotificationSound::Ping]
+        vec![NotificationSound::Pulse]
     );
     assert_eq!(
         d.read(|s| s.toasts.len()),
@@ -696,7 +698,7 @@ fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
     assert!(err_posted[0].body.contains("Rate limit exceeded"));
     assert_eq!(
         crate::notify::take_sounds_for_test(),
-        vec![NotificationSound::Basso]
+        vec![NotificationSound::Ember]
     );
 
     // Per-category toggle disables Attention while leaving Done active with a custom sound.
@@ -765,6 +767,163 @@ fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
     assert!(d.cx.debug_bounds("pref-row:Turn finished").is_some());
     assert!(d.cx.debug_bounds("pref-row:Needs attention").is_some());
     assert!(d.cx.debug_bounds("pref-row:Errors").is_some());
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Read-only permission prompts auto-approve by default, while mutating prompts
+/// support Y/N/A keyboard shortcuts and per-thread Allow all.
+#[gpui::test]
+fn auto_approves_read_only_and_supports_allow_all_and_shortcuts(cx: &mut TestAppContext) {
+    use crate::agent::{Answer, Event, Kind};
+    use crate::model::{Block, ThreadState};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    let (tid, session_gen) = d.read(|s| {
+        let t = s.current_thread().unwrap();
+        (t.id, t.session.as_ref().map_or(0, |sess| sess.generation))
+    });
+    let answers = || {
+        vec![
+            Answer { id: "allow".into(), name: "Allow".into(), allow: true },
+            Answer { id: "deny".into(), name: "Deny".into(), allow: false },
+        ]
+    };
+
+    // 1. Read-only tool permission auto-approves immediately without waiting.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().state = ThreadState::Running;
+        s.on_event(
+            tid,
+            session_gen,
+            Event::Permission {
+                id: 1,
+                tool: "read-1".into(),
+                title: "Read Cargo.toml".into(),
+                kind: Some(Kind::Read),
+                answers: answers(),
+            },
+            cx,
+        );
+    });
+    d.read(|s| {
+        let t = s.current_thread().unwrap();
+        assert!(!t.awaiting_user(), "read-only tool must auto-approve");
+        assert!(matches!(
+            t.blocks.last(),
+            Some(Block::Permission(p)) if p.id == 1 && p.chosen.as_deref() == Some("Allow")
+        ));
+    });
+
+    // 2. Execute tool prompts and can be approved via Enter on an empty composer,
+    //    or via Y / N / A when workspace focus is active.
+    d.act(|s, cx| {
+        s.on_event(
+            tid,
+            session_gen,
+            Event::Permission {
+                id: 2,
+                tool: "bash-2".into(),
+                title: "Run cargo test".into(),
+                kind: Some(Kind::Execute),
+                answers: answers(),
+            },
+            cx,
+        );
+    });
+    assert!(d.read(|s| s.current_thread().unwrap().awaiting_user()));
+    assert!(d.cx.debug_bounds("allow-all-2").is_some());
+    d.keys("enter");
+    d.read(|s| {
+        let t = s.current_thread().unwrap();
+        assert!(!t.awaiting_user());
+        assert!(matches!(
+            t.blocks.last(),
+            Some(Block::Permission(p)) if p.id == 2 && p.chosen.as_deref() == Some("Allow")
+        ));
+    });
+
+    // Focus the workspace root so single-letter Y / N / A shortcuts apply.
+    let ws_focus = d.read(|s| s.focus.clone());
+    d.cx.update(|window, _| ws_focus.focus(window));
+    d.settle();
+
+    d.act(|s, cx| {
+        s.on_event(
+            tid,
+            session_gen,
+            Event::Permission {
+                id: 3,
+                tool: "bash-3".into(),
+                title: "Run rm -rf".into(),
+                kind: Some(Kind::Execute),
+                answers: answers(),
+            },
+            cx,
+        );
+    });
+    d.keys("n");
+    d.read(|s| {
+        let t = s.current_thread().unwrap();
+        assert!(!t.awaiting_user());
+        assert!(matches!(
+            t.blocks.last(),
+            Some(Block::Permission(p)) if p.id == 3 && p.chosen.as_deref() == Some("Deny")
+        ));
+    });
+
+    // 3. Pressing `a` enables per-thread Allow all, approves pending cards, shows the badge,
+    //    and auto-approves subsequent Execute prompts until disabled.
+    d.act(|s, cx| {
+        s.on_event(
+            tid,
+            session_gen,
+            Event::Permission {
+                id: 4,
+                tool: "bash-4".into(),
+                title: "Run build".into(),
+                kind: Some(Kind::Execute),
+                answers: answers(),
+            },
+            cx,
+        );
+    });
+    d.keys("a");
+    assert!(d.read(|s| s.current_thread().unwrap().allow_all_permissions));
+    assert!(d.cx.debug_bounds("composer-allow-all").is_some());
+
+    d.act(|s, cx| {
+        s.on_event(
+            tid,
+            session_gen,
+            Event::Permission {
+                id: 5,
+                tool: "bash-5".into(),
+                title: "Run clippy".into(),
+                kind: Some(Kind::Execute),
+                answers: answers(),
+            },
+            cx,
+        );
+    });
+    d.read(|s| {
+        let t = s.current_thread().unwrap();
+        assert!(!t.awaiting_user(), "allow_all_permissions must auto-approve Execute");
+        assert!(matches!(
+            t.blocks.last(),
+            Some(Block::Permission(p)) if p.id == 5 && p.chosen.as_deref() == Some("Allow")
+        ));
+    });
+
+    // Clicking the composer Allow all pill turns it off.
+    let pill = d.cx.debug_bounds("composer-allow-all").unwrap();
+    d.cx.simulate_click(pill.center(), Modifiers::none());
+    d.settle();
+    assert!(!d.read(|s| s.current_thread().unwrap().allow_all_permissions));
 
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
@@ -3887,6 +4046,81 @@ fn virtualizes_a_long_persisted_thread_while_wheeling(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// Scrolling up from the bottom of a persisted thread into tall work-done
+/// activity runs must move smoothly by the wheel delta instead of teleporting
+/// when unvisited rows expand from 64px stubs to their real height.
+#[gpui::test]
+fn scrolling_up_over_tall_work_done_blocks_does_not_jump(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{Kind, Status},
+        model::{Block, Message, ToolCall},
+        settings::ActivityMode,
+    };
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    {
+        let mut d = boot(cx, &config);
+        d.act(|s, cx| {
+            s.settings.activity = ActivityMode::Visible;
+            let thread = s.current_thread_mut().unwrap();
+            for turn in 0..8 {
+                thread.blocks.push(Block::User(Message {
+                    text: format!("Turn {turn}: run checks and inspect files.").into(),
+                    at: Some(1_000 + turn as i64),
+                }));
+                for step in 0..16 {
+                    thread.blocks.push(Block::Tool(ToolCall {
+                        id: format!("t-{turn}-{step}"),
+                        title: format!("Read src/module_{turn}/file_{step}.rs"),
+                        kind: Kind::Read,
+                        status: Status::Done,
+                        output: String::new(),
+                        diffs: Vec::new(),
+                        locations: Vec::new(),
+                    }));
+                }
+                thread.blocks.push(Block::Text(format!(
+                    "Completed turn {turn} after inspecting all files."
+                )));
+            }
+            cx.notify();
+        });
+        d.act(|s, _| s.save_now());
+    }
+
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    d.settle();
+    d.act(|s, cx| {
+        s.settings.activity = ActivityMode::Visible;
+        cx.notify();
+    });
+    d.settle();
+
+    let transcript = d.read(|s| s.transcript.bounds());
+    let step_px = px(40.);
+    for step in 0..40 {
+        let before_row = d.read(|s| s.transcript.first_visible_row());
+        let before_top = d.read(|s| s.transcript.state().bounds_for_item(before_row).map(|b| b.top()));
+        d.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: transcript.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), step_px)),
+            ..Default::default()
+        });
+        d.settle();
+        let after_top = d.read(|s| s.transcript.state().bounds_for_item(before_row).map(|b| b.top()));
+        if let (Some(before), Some(after)) = (before_top, after_top) {
+            let moved = after - before;
+            assert!(
+                moved >= px(-1.) && moved <= step_px + px(8.),
+                "scroll-up step {step} jumped instead of moving smoothly: before={before:?} after={after:?} moved={moved:?} (expected <= {step_px:?})"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 #[gpui::test]
 fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
@@ -3899,18 +4133,23 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
     let old_id = d.read(|s| s.current_thread().unwrap().id);
     d.act(|s, cx| {
         let t = s.current_thread_mut().unwrap();
+        t.pinned_at = Some(crate::model::now_ms());
         t.submit("first task", "first task".into(), false);
         t.blocks.push(crate::model::Block::Text("Completed first task.".into()));
         t.state = crate::model::ThreadState::Done;
-        t.usage = Some((255_000, 1_000_000));
+        t.usage = Some((210_000, 1_000_000));
         s.maybe_auto_handoff(old_id, cx);
         assert_eq!(
             s.current_thread().unwrap().id,
             old_id,
-            "25% of a 1.0M window stays in the current thread"
+            "21% of a 1.0M window (below 500K default cap) stays in the current thread"
+        );
+        assert!(
+            s.current_thread().unwrap().is_pinned(),
+            "pinned thread stays pinned below its context limit"
         );
         let t = s.current_thread_mut().unwrap();
-        t.usage = Some((760_000, 1_000_000));
+        t.usage = Some((510_000, 1_000_000));
         s.maybe_auto_handoff(old_id, cx);
         cx.notify();
     });
@@ -3918,6 +4157,17 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
 
     let new_id = d.read(|s| s.current_thread().unwrap().id);
     assert_ne!(new_id, old_id, "turn-end auto-handoff switches to a fresh thread");
+    let old_still_pinned = d.read(|s| {
+        s.current_project()
+            .threads
+            .iter()
+            .find(|t| t.id == old_id)
+            .is_some_and(|t| t.is_pinned())
+    });
+    assert!(
+        !old_still_pinned,
+        "thread reaching its context limit is auto-removed from pinned threads"
+    );
     let ws = d.ws.clone();
     let seeded = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert!(

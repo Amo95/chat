@@ -233,6 +233,10 @@ struct Ctx {
     select: Option<(super::select::Shared, usize)>,
     segment: Cell<usize>,
     on_link: Option<OnLink>,
+    /// Per-word opacity while a streaming reply reveals, and the next
+    /// rendered word's index. `None` for everything else.
+    fade: Option<super::reveal::Fade>,
+    word: Cell<usize>,
 }
 
 /// What clicking a link does; without one, only web and mail links open.
@@ -268,9 +272,14 @@ struct Style {
     strike: bool,
     code: bool,
     link: Option<String>,
+    /// Inline file link with a leading file-kind icon and clean basename.
+    file_badge: bool,
     /// Part of a mention chip, which draws its own background and border.
     chip: bool,
 }
+
+/// Space reserved before an inline file badge's basename for its 13px file-kind icon.
+const FILE_LEAD: &str = "\u{a0}\u{a0}\u{a0}\u{a0}";
 
 /// One paragraph's worth of styled text, with link ranges for click handling.
 #[derive(Default)]
@@ -280,10 +289,56 @@ struct Inline {
     links: Vec<(Range<usize>, String)>,
     /// Mentions drawn as chips: their range and icon.
     chips: Vec<(Range<usize>, SharedString)>,
+    /// Inline file links drawn with a leading tinted file-kind icon.
+    file_badges: Vec<(Range<usize>, SharedString, super::file_kind::Tint)>,
     /// Local images, drawn below the text: as written, and where they are.
     images: Vec<(String, std::path::PathBuf)>,
     /// Whether file paths written as plain text become links.
     autolink: bool,
+}
+
+/// If `url` points to a local/workspace file (not http/https/mailto/chip), return
+/// `(display_label, icon_path, tint)` for rendering an inline file badge.
+fn file_badge_info(url: &str, custom_label: Option<&str>) -> Option<(String, SharedString, super::file_kind::Tint)> {
+    if is_web(url) || url.starts_with("chip:") || url.starts_with('#') {
+        return None;
+    }
+    let raw = url.strip_prefix("file://").unwrap_or(url);
+    let raw_no_anchor = raw.split('#').next().unwrap_or(raw);
+    let raw_no_query = raw_no_anchor.split('?').next().unwrap_or(raw_no_anchor);
+    if raw_no_query.is_empty() || raw_no_query.contains("://") {
+        return None;
+    }
+    // Strip trailing `:line` or `:line:col` / `:line-line` suffix to inspect filename.
+    let mut clean = raw_no_query;
+    let mut line_suffix = String::new();
+    for _ in 0..2 {
+        if let Some((head, tail)) = clean.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            line_suffix = format!(":{tail}{line_suffix}");
+            clean = head;
+        } else {
+            break;
+        }
+    }
+    let path = std::path::Path::new(clean);
+    let file_name = path.file_name().and_then(|n| n.to_str())?;
+    let looks_like_file = file_name.contains('.')
+        || matches!(
+            file_name.to_ascii_lowercase().as_str(),
+            "makefile" | "dockerfile" | "containerfile" | "justfile" | "rakefile" | "gemfile" | "procfile" | "license" | "readme"
+        );
+    if !looks_like_file {
+        return None;
+    }
+    let (icon, tint) = super::file_kind::file_kind(path);
+    let display = match custom_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lbl) if !lbl.contains('/') && !lbl.contains('\\') => lbl.to_string(),
+        _ => format!("{file_name}{line_suffix}"),
+    };
+    Some((display, icon, tint))
 }
 
 impl Inline {
@@ -301,6 +356,27 @@ impl Inline {
             }
         }
     }
+    /// Push an inline file badge with a leading tinted file-kind icon and clickable basename.
+    fn push_file_badge(
+        &mut self,
+        url: String,
+        display: &str,
+        icon: SharedString,
+        tint: super::file_kind::Tint,
+        style: &Style,
+    ) {
+        let start = self.text.len();
+        let badge_style = Style {
+            code: false,
+            link: Some(url),
+            file_badge: true,
+            ..style.clone()
+        };
+        let shown = display.replace(' ', "\u{a0}");
+        self.push(&format!("{FILE_LEAD}{shown}"), &badge_style);
+        self.file_badges.push((start..self.text.len(), icon, tint));
+    }
+
     /// `s`, with any file paths in it linked to themselves.
     fn push_linking_paths(&mut self, s: &str, style: &Style) {
         if !self.autolink || style.link.is_some() || style.chip {
@@ -309,7 +385,12 @@ impl Inline {
         let mut at = 0;
         for span in path_spans(s) {
             self.push(&s[at..span.start], style);
-            self.push(&s[span.clone()], &Style { link: Some(s[span.clone()].to_string()), ..style.clone() });
+            let raw = &s[span.clone()];
+            if let Some((display, icon, tint)) = file_badge_info(raw, None) {
+                self.push_file_badge(raw.to_string(), &display, icon, tint, style);
+            } else {
+                self.push(raw, &Style { link: Some(raw.to_string()), ..style.clone() });
+            }
             at = span.end;
         }
         self.push(&s[at..], style);
@@ -364,14 +445,22 @@ impl Inline {
                     self.push(&format!("{}{shown}{}", super::mentions::LEAD, super::mentions::TRAIL), &chip);
                     self.chips.push((start..self.text.len(), icon.into()));
                 }
-                Node::Link(l) => self.walk(
-                    &l.children,
-                    &Style {
-                        link: Some(l.url.clone()),
-                        ..style.clone()
-                    },
-                    breaks,
-                ),
+                Node::Link(l) => {
+                    let mut label = Inline::default();
+                    label.walk(&l.children, &Style::default(), Breaks::Soft);
+                    if let Some((display, icon, tint)) = file_badge_info(&l.url, Some(&label.text)) {
+                        self.push_file_badge(l.url.clone(), &display, icon, tint, style);
+                    } else {
+                        self.walk(
+                            &l.children,
+                            &Style {
+                                link: Some(l.url.clone()),
+                                ..style.clone()
+                            },
+                            breaks,
+                        );
+                    }
+                }
                 Node::LinkReference(l) => self.walk(&l.children, style, breaks),
                 Node::Image(i) if let Some(path) = crate::agent::local_image(&i.url) => self.images.push((i.url.clone(), path)),
                 Node::Image(i) => self.push(
@@ -411,10 +500,20 @@ impl Inline {
             .map(|(len, s)| TextRun {
                 len: *len,
                 font: Font {
-                    family: if s.code || s.chip { cx.mono.clone() } else { crate::theme::ui_font() },
+                    family: if (s.code || s.chip) && !s.file_badge {
+                        cx.mono.clone()
+                    } else {
+                        crate::theme::ui_font()
+                    },
                     features: FontFeatures::default(),
                     fallbacks: None,
-                    weight: if s.bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
+                    weight: if s.bold {
+                        FontWeight::SEMIBOLD
+                    } else if s.file_badge {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    },
                     style: if s.italic { FontStyle::Italic } else { FontStyle::Normal },
                 },
                 color: rgb(if s.link.is_some() {
@@ -423,8 +522,8 @@ impl Inline {
                     colors.text
                 })
                 .into(),
-                background_color: (s.code || s.chip).then(|| rgb(colors.hover).into()),
-                underline: s.link.as_ref().map(|_| UnderlineStyle {
+                background_color: ((s.code || s.chip) && !s.file_badge).then(|| rgb(colors.hover).into()),
+                underline: (s.link.is_some() && !s.file_badge).then(|| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(Hsla::from(rgb(colors.blue)).opacity(0.4)),
                     wavy: false,
@@ -435,16 +534,31 @@ impl Inline {
                 }),
             })
             .collect::<Vec<_>>();
+        let runs = match &cx.fade {
+            Some(fade) => fade_runs(&self.text, runs, fade, &cx.word),
+            None => runs,
+        };
         let text = SharedString::from(self.text);
         let styled = StyledText::new(text.clone()).with_runs(runs);
         let layout = styled.layout().clone();
         let chips = std::mem::take(&mut self.chips);
+        let file_badges: Vec<(Range<usize>, SharedString, Hsla)> = std::mem::take(&mut self.file_badges)
+            .into_iter()
+            .map(|(range, icon, tint)| (range, icon, rgb(tint.color(colors)).into()))
+            .collect();
         let wrap = |child: AnyElement| -> AnyElement {
-            if chips.is_empty() {
+            if chips.is_empty() && file_badges.is_empty() {
                 return child;
             }
-            Chips { child, layout: layout.clone(), chips: chips.clone(), border: rgb(colors.border).into(), ink: rgb(colors.muted).into() }
-                .into_any_element()
+            Chips {
+                child,
+                layout: layout.clone(),
+                chips: chips.clone(),
+                file_badges: file_badges.clone(),
+                border: rgb(colors.border).into(),
+                ink: rgb(colors.muted).into(),
+            }
+            .into_any_element()
         };
         if self.links.is_empty() {
             return cx.selectable(layout.clone(), text, wrap(styled.into_any_element()));
@@ -465,12 +579,71 @@ impl Inline {
     }
 }
 
-/// Text with mention chips drawn over it: a border around each mention and its
-/// file's icon in the space left before the name, as in the composer.
+/// `runs` with the still-fading words of `text` drawn at their opacity. Words
+/// are counted from `word` on, in rendered order, and `word` moves past them.
+/// Runs split only around faded words, so settled text keeps its runs.
+fn fade_runs(text: &str, runs: Vec<TextRun>, fade: &super::reveal::Fade, word: &Cell<usize>) -> Vec<TextRun> {
+    let mut dim: Vec<(Range<usize>, f32)> = Vec::new();
+    let mut n = word.get();
+    let mut start = None;
+    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if !c.is_whitespace() {
+            start.get_or_insert(i);
+            continue;
+        }
+        let Some(s) = start.take() else { continue };
+        let alpha = fade.opacity(n);
+        n += 1;
+        if alpha >= 1. {
+            continue;
+        }
+        match dim.last_mut() {
+            // Words fading together share one run, spaces included.
+            Some((range, a)) if *a == alpha => range.end = i,
+            _ => dim.push((s..i, alpha)),
+        }
+    }
+    word.set(n);
+    if dim.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + dim.len() * 2);
+    let (mut at, mut d) = (0, 0);
+    for run in runs {
+        let end = at + run.len;
+        let mut pos = at;
+        while pos < end {
+            while d < dim.len() && dim[d].0.end <= pos {
+                d += 1;
+            }
+            let (next, alpha) = match dim.get(d) {
+                Some((range, alpha)) if range.start <= pos => (range.end.min(end), *alpha),
+                Some((range, _)) => (range.start.min(end), 1.),
+                None => (end, 1.),
+            };
+            let mut piece = run.clone();
+            piece.len = next - pos;
+            if alpha < 1. {
+                piece.color = piece.color.opacity(alpha);
+                piece.background_color = piece.background_color.map(|c| c.opacity(alpha));
+                if let Some(underline) = &mut piece.underline {
+                    underline.color = underline.color.map(|c| c.opacity(alpha));
+                }
+            }
+            out.push(piece);
+            pos = next;
+        }
+        at = end;
+    }
+    out
+}
+
+/// Text with mention chips and inline file-badge icons drawn over it.
 struct Chips {
     child: AnyElement,
     layout: TextLayout,
     chips: Vec<(Range<usize>, SharedString)>,
+    file_badges: Vec<(Range<usize>, SharedString, Hsla)>,
     border: Hsla,
     ink: Hsla,
 }
@@ -519,6 +692,34 @@ impl Element for Chips {
             let size = px(12.).min(room - px(4.)).max(px(8.));
             let at = point(start.x + (room - size) / 2., chip.center().y - size / 2.);
             let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), TransformationMatrix::unit(), self.ink, cx);
+        }
+        for (range, icon, color) in &self.file_badges {
+            let lead = range.start + FILE_LEAD.len();
+            let (Some(start), Some(name)) = (
+                self.layout.position_for_index(range.start),
+                self.layout.position_for_index(lead),
+            ) else {
+                continue;
+            };
+            if start.y != name.y {
+                continue;
+            }
+            let room = (name.x - start.x).max(px(0.));
+            let size = px(13.).min(room - px(2.)).max(px(9.));
+            let at = point(start.x + ((room - size) / 2.).max(px(0.)), start.y + (line - size) / 2.);
+            let _ = window.paint_svg(
+                Bounds {
+                    origin: at,
+                    size: Size {
+                        width: size,
+                        height: size,
+                    },
+                },
+                icon.clone(),
+                TransformationMatrix::unit(),
+                *color,
+                cx,
+            );
         }
     }
 }
@@ -829,15 +1030,64 @@ pub fn render(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
 ) -> AnyElement {
+    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, None).0
+}
+
+/// Render the revealed part of a streaming reply, fading its words in by
+/// `fade`. Also returns how many words were drawn, for the next frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_revealing(
+    id: SharedString,
+    text: &str,
+    breaks: Breaks,
+    colors: Palette,
+    mono: SharedString,
+    mono_size: Pixels,
+    select: Option<(super::select::Shared, usize)>,
+    on_link: Option<OnLink>,
+    fade: super::reveal::Fade,
+) -> (AnyElement, usize) {
+    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, Some(fade))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with(
+    id: SharedString,
+    text: &str,
+    breaks: Breaks,
+    colors: Palette,
+    mono: SharedString,
+    mono_size: Pixels,
+    select: Option<(super::select::Shared, usize)>,
+    on_link: Option<OnLink>,
+    fade: Option<super::reveal::Fade>,
+) -> (AnyElement, usize) {
     super::syntax::set_dark(colors.dark);
-    let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link };
+    let cx = Ctx {
+        id,
+        next: Cell::new(0),
+        colors,
+        mono,
+        mono_size,
+        breaks,
+        select,
+        segment: Cell::new(0),
+        on_link,
+        fade,
+        word: Cell::new(0),
+    };
+    let element = render_ast(&cx, text);
+    (element, cx.word.get())
+}
+
+fn render_ast(cx: &Ctx, text: &str) -> AnyElement {
     match parsed_markdown(&cx.id, text) {
         Ok(ast) => match ast.as_ref() {
             Node::Root(root) => col()
                 .w_full()
                 .gap(px(10.))
                 .text_size(px(crate::theme::ui_size()))
-                .children(blocks(&root.children, &cx))
+                .children(blocks(&root.children, cx))
                 .into_any_element(),
             _ => div()
                 .text_size(px(crate::theme::ui_size()))
@@ -1042,6 +1292,35 @@ mod tests {
         path_spans, strip_tags,
     };
 
+    fn run(len: usize) -> gpui::TextRun {
+        gpui::TextRun {
+            len,
+            font: gpui::font("Helvetica"),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    #[test]
+    fn fades_only_the_trailing_words_and_counts_every_word() {
+        use super::super::reveal::Fade;
+        let text = "one two three four";
+        // Words 0..2 settled, 2 halfway, 3 not yet reported.
+        let fade = Fade::new(3, vec![(2..3, 0.5)]);
+        let word = std::cell::Cell::new(0);
+        let runs = super::fade_runs(text, vec![run(4), run(14)], &fade, &word);
+        assert_eq!(word.get(), 4);
+        let shape: Vec<(usize, f32)> = runs.iter().map(|r| (r.len, r.color.a)).collect();
+        assert_eq!(shape, [(4, 1.), (4, 1.), (5, 0.5), (1, 1.), (4, 0.)]);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        // Settled text keeps its runs untouched; the count carries across blocks.
+        let runs = super::fade_runs("five six", vec![run(8)], &Fade::new(9, vec![]), &word);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(word.get(), 6);
+    }
+
     #[test]
     fn finds_media_references_in_markdown_and_chips() {
         let text = "Recorded `out/demo.mp4` and ![shot](/tmp/a.png).\n\nSee [the clip](./clips/b.webm), and [x](<chip:file|@shots/c.png>). Twice: out/demo.mp4";
@@ -1179,7 +1458,23 @@ mod tests {
         let mut i = Inline { autolink: true, ..Inline::default() };
         i.walk(&p.children, &Style::default(), Breaks::Soft);
         assert_eq!(i.links.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
+        assert_eq!(i.file_badges.len(), 2);
+        assert!(i.text.contains("a.rs") && i.text.contains("b.rs"));
+        assert!(!i.text.contains("src/a.rs"));
         assert!(flatten("open src/b.rs now", Breaks::Soft).links.is_empty());
+    }
+
+    #[test]
+    fn markdown_file_links_become_file_badges() {
+        let i = flatten(
+            "Edited [agent.rs](file:///repo/src/agent.rs) and [src/settings.rs](src/settings.rs) plus [docs](https://example.com).",
+            Breaks::Soft,
+        );
+        assert_eq!(i.file_badges.len(), 2);
+        assert_eq!(i.links.len(), 3);
+        assert!(i.text[i.file_badges[0].0.clone()].ends_with("agent.rs"));
+        assert!(i.text[i.file_badges[1].0.clone()].ends_with("settings.rs"));
+        assert_eq!(i.file_badges[0].2, super::super::file_kind::Tint::Orange);
     }
     #[test]
     fn soft_and_hard_breaks() {

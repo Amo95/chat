@@ -41,8 +41,8 @@ fn icon_control(
     selected: bool,
 ) -> Stateful<Div> {
     let (button_size, icon_size, radius) = match size {
-        IconButtonSize::Chrome => (CHROME_BUTTON, CHROME_ICON, 7.),
-        IconButtonSize::Compact => (COMPACT_BUTTON, COMPACT_ICON, 6.),
+        IconButtonSize::Chrome => (CHROME_BUTTON, CHROME_ICON, colors.corner(7.)),
+        IconButtonSize::Compact => (COMPACT_BUTTON, COMPACT_ICON, colors.corner(6.)),
     };
 
     row()
@@ -452,7 +452,7 @@ pub fn section(colors: Palette, title: impl Into<SharedString>, count: Option<us
 }
 pub fn card(colors: Palette) -> Div {
     col()
-        .rounded(px(8.))
+        .rounded(px(colors.corner(8.)))
         .border_1()
         .border_color(rgb(colors.border))
         .bg(rgb(colors.background))

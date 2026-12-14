@@ -1,5 +1,7 @@
 //! PTY I/O and VT state live off the UI thread; GPUI paints only the visible grid.
-use super::*;
+use super::{ui::*, *};
+use crate::icons::Glyph;
+use gpui_component::tooltip::Tooltip;
 use alacritty_terminal::{
     event::{Event as TerminalEvent, EventListener, Notify, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
@@ -19,6 +21,10 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use std::{collections::HashMap, sync::Arc};
 
 const HEIGHT: f32 = 20.;
+/// Maximum non-empty lines captured from terminal output when nothing is selected.
+const MAX_CHAT_CAPTURE_LINES: usize = 80;
+/// Maximum byte length of captured terminal text sent to the chat composer.
+const MAX_CHAT_CAPTURE_BYTES: usize = 4000;
 /// What reads as a URL in plain output; programs can also mark links themselves (OSC 8).
 const URL: &str = r#"(https?://|file://|mailto:|ftp://|ssh://|git://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{}\^`]+"#;
 actions!(terminal, [SendTab, SendBackTab]);
@@ -84,6 +90,7 @@ pub(super) struct TerminalView {
     /// The link under the pointer while ⌘ is held: its cells and where it goes.
     link: Option<(Match, String)>,
     pub(super) request_focus: bool,
+    on_send_to_chat: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     _events: Task<()>,
 }
 impl Drop for TerminalView {
@@ -192,9 +199,22 @@ impl TerminalView {
                 pointer: None,
                 link: None,
                 request_focus: true,
+                on_send_to_chat: None,
                 _events: events,
             }
         }))
+    }
+
+    /// Register a handler invoked when the user clicks "Send to chat".
+    pub(super) fn set_send_to_chat(&mut self, cb: impl Fn(String, &mut Window, &mut App) + 'static) {
+        self.on_send_to_chat = Some(Rc::new(cb));
+    }
+
+    /// Capture the current terminal selection or recent non-empty output lines,
+    /// bounded to at most 4000 UTF-8 bytes.
+    pub(super) fn capture_for_chat(&self) -> Option<String> {
+        let term = self.term.lock();
+        capture_term_text(&term)
     }
     /// How far up from the bottom it's scrolled, and how much history there is.
     #[cfg(test)]
@@ -599,6 +619,73 @@ impl Render for TerminalView {
             .flex_col()
             .bg(rgb(colors.background))
             .text_color(rgb(colors.code))
+            .when(self.on_send_to_chat.is_some(), |view| {
+                let has_selection = self
+                    .term
+                    .lock()
+                    .selection_to_string()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let hint = if has_selection { "Selection" } else { "Last 80 lines" };
+                let tip = if has_selection {
+                    "Insert selected terminal text into chat composer"
+                } else {
+                    "Insert recent terminal output into chat composer (up to 80 lines)"
+                };
+                view.child(
+                    row()
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap(px(8.))
+                        .justify_between()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(rgb(colors.row_border))
+                        .bg(rgb(colors.chrome))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .items_center()
+                                .min_w_0()
+                                .child(icon(Glyph::Terminal).size(px(12.5)).text_color(rgb(colors.muted)))
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(11.)))
+                                        .text_color(rgb(colors.muted))
+                                        .truncate()
+                                        .child(hint),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .id("terminal-send-to-chat")
+                                .debug_selector(|| "terminal-send-to-chat".into())
+                                .h(px(20.))
+                                .px(px(7.))
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .bg(rgb(colors.panel))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text))
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    let Some(cb) = s.on_send_to_chat.clone() else { return };
+                                    if let Some(captured) = s.capture_for_chat() {
+                                        cb(captured, window, cx);
+                                    }
+                                }))
+                                .child(icon(Glyph::Message).size(px(11.)).text_color(rgb(colors.muted)))
+                                .child("Send to chat"),
+                        ),
+                )
+            })
             .when(self.exited, |view| {
                 view.child(
                     div()
@@ -851,6 +938,62 @@ impl Render for TerminalView {
     }
 }
 
+/// Extract the active selection or up to `MAX_CHAT_CAPTURE_LINES` recent
+/// non-empty lines from `term`, bounded to `MAX_CHAT_CAPTURE_BYTES` safely.
+fn capture_term_text<T>(term: &Term<T>) -> Option<String> {
+    if let Some(sel) = term.selection_to_string() {
+        let trimmed = sel.trim_matches('\n');
+        if !trimmed.trim().is_empty() {
+            return Some(truncate_head_utf8(trimmed, MAX_CHAT_CAPTURE_BYTES));
+        }
+    }
+    let top = term.topmost_line();
+    let bottom = term.bottommost_line();
+    if bottom < top {
+        return None;
+    }
+    let start_line = Line(bottom.0.saturating_sub(500).max(top.0));
+    let raw = term.bounds_to_string(
+        CellPoint::new(start_line, Column(0)),
+        CellPoint::new(bottom, term.last_column()),
+    );
+    let non_empty: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    let start = non_empty.len().saturating_sub(MAX_CHAT_CAPTURE_LINES);
+    let joined = non_empty[start..].join("\n");
+    Some(truncate_tail_utf8(&joined, MAX_CHAT_CAPTURE_BYTES))
+}
+
+fn truncate_head_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(nl) = text[start..].find('\n') {
+        let after_nl = start + nl + 1;
+        if after_nl < text.len() {
+            start = after_nl;
+        }
+    }
+    text[start..].to_string()
+}
+
 /// A URL without the punctuation that usually ends the sentence around it,
 /// nor a closing bracket it doesn't open.
 fn trim_url(text: &str) -> &str {
@@ -1073,6 +1216,62 @@ mod tests {
         }
         let _ = sender.send(Msg::Shutdown);
         thread.join().unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn capture_term_text_prefers_selection_and_limits_lines_and_bytes() {
+        let mut term = Term::new(
+            Config {
+                scrolling_history: 500,
+                ..Config::default()
+            },
+            &GridSize { rows: 10, cols: 120 },
+            VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        assert_eq!(capture_term_text(&term), None);
+
+        for i in 1..=120 {
+            parser.advance(&mut term, format!("line {i:03}\r\n\r\n").as_bytes());
+        }
+        let captured = capture_term_text(&term).expect("recent output captured");
+        let lines: Vec<&str> = captured.lines().collect();
+        assert_eq!(lines.len(), MAX_CHAT_CAPTURE_LINES);
+        assert_eq!(lines.first().copied(), Some("line 041"));
+        assert_eq!(lines.last().copied(), Some("line 120"));
+
+        // Selection overrides recent-lines fallback.
+        let target_line = (0..10)
+            .map(Line)
+            .find(|&l| term.grid()[l][Column(0)].c == 'l')
+            .expect("visible line starting with 'l'");
+        term.selection = Some(Selection::new(
+            SelectionType::Lines,
+            CellPoint::new(target_line, Column(0)),
+            Direction::Left,
+        ));
+        if let Some(sel) = &mut term.selection {
+            sel.update(CellPoint::new(target_line, Column(5)), Direction::Right);
+        }
+        let selected = capture_term_text(&term).expect("selection captured");
+        assert!(selected.starts_with("line ") && selected.lines().count() == 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn utf8_truncation_stays_within_byte_limit_on_multibyte_chars() {
+        let emoji_line = "🦀".repeat(1200); // 4800 bytes
+        let head = truncate_head_utf8(&emoji_line, MAX_CHAT_CAPTURE_BYTES);
+        assert!(head.len() <= MAX_CHAT_CAPTURE_BYTES);
+        assert_eq!(head.chars().count(), 1000);
+
+        let tail = truncate_tail_utf8(&emoji_line, MAX_CHAT_CAPTURE_BYTES);
+        assert!(tail.len() <= MAX_CHAT_CAPTURE_BYTES);
+        assert_eq!(tail.chars().count(), 1000);
+
+        let mixed = format!("{}\n{}\n{}", "🦀".repeat(600), "middle line", "🎉".repeat(600));
+        let bounded = truncate_tail_utf8(&mixed, MAX_CHAT_CAPTURE_BYTES);
+        assert!(bounded.len() <= MAX_CHAT_CAPTURE_BYTES);
+        assert!(bounded.starts_with("middle line\n") || bounded.starts_with('🎉'));
     }
 }
 

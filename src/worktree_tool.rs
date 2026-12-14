@@ -20,9 +20,7 @@ const TOOL: &str = "set_worktree";
 const TITLE_TOOL: &str = "set_title";
 const PROTOTYPE_CREATE_TOOL: &str = "prototype_create";
 const PROTOTYPE_OPEN_TOOL: &str = "prototype_open";
-const SPAWN_SUBTASK_TOOL: &str = "spawn_subtask";
-const STATUS_SUBTASK_TOOL: &str = "status_subtask";
-const COLLECT_SUBTASK_TOOL: &str = "collect_subtask";
+const QUERY_CODEBASE_TOOL: &str = "query_codebase";
 /// Longer titles are cut here; the thread list shows far less anyway.
 const TITLE_LIMIT: usize = 120;
 
@@ -41,6 +39,7 @@ pub enum Message {
     Worktree(Report),
     Title { thread: usize, title: String },
     Prototype { thread: usize, call: PrototypeCall },
+    RefreshRepo { folder: PathBuf },
 }
 
 /// A deliberately narrow request for the native prototype tab. Paths are
@@ -50,128 +49,6 @@ pub enum Message {
 pub enum PrototypeCall {
     Create { name: String, platform: String },
     Open { canvas: String },
-}
-
-/// Extended client request envelope over the existing Unix socket protocol.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ClientMessage {
-    Legacy(Message),
-    SpawnSubtask {
-        thread: usize,
-        task: String,
-        branch: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<String>,
-    },
-    StatusSubtask {
-        thread: usize,
-        id: String,
-    },
-    CollectSubtask {
-        thread: usize,
-        id: String,
-    },
-}
-
-/// Structured server response over the existing Unix socket protocol.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ServerResponse {
-    Ack(Result<String, String>),
-    SubtaskSpawned {
-        id: String,
-        branch: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<String>,
-    },
-    SubtaskStatus {
-        id: String,
-        state: String,
-        branch: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-    },
-    SubtaskCollected {
-        id: String,
-        branch: String,
-        output: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diff_summary: Option<String>,
-    },
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-struct SubtaskRecord {
-    id: String,
-    branch: String,
-    agent: Option<String>,
-    state: String,
-    task: String,
-}
-
-fn subtask_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, SubtaskRecord>> {
-    static REGISTRY: OnceLock<std::sync::Mutex<std::collections::HashMap<String, SubtaskRecord>>> =
-        OnceLock::new();
-    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-fn next_subtask_id(thread: usize) -> String {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("subtask-{thread}-{seq}")
-}
-
-fn handle_subtask_message(message: ClientMessage) -> ServerResponse {
-    let mut registry = match subtask_registry().lock() {
-        Ok(guard) => guard,
-        Err(_) => return ServerResponse::Error("Subtask registry lock poisoned.".into()),
-    };
-    match message {
-        ClientMessage::SpawnSubtask {
-            thread,
-            task,
-            branch,
-            agent,
-        } => {
-            let id = next_subtask_id(thread);
-            registry.insert(
-                id.clone(),
-                SubtaskRecord {
-                    id: id.clone(),
-                    branch: branch.clone(),
-                    agent: agent.clone(),
-                    state: "queued".into(),
-                    task,
-                },
-            );
-            ServerResponse::SubtaskSpawned { id, branch, agent }
-        }
-        ClientMessage::StatusSubtask { id, .. } => match registry.get(&id) {
-            Some(record) => ServerResponse::SubtaskStatus {
-                id: record.id.clone(),
-                state: record.state.clone(),
-                branch: record.branch.clone(),
-                summary: Some(record.task.clone()),
-            },
-            None => ServerResponse::Error(format!("Unknown subtask {id}.")),
-        },
-        ClientMessage::CollectSubtask { id, .. } => match registry.get(&id) {
-            Some(record) => ServerResponse::SubtaskCollected {
-                id: record.id.clone(),
-                branch: record.branch.clone(),
-                output: format!(
-                    "Subtask {} ({}) on branch {} [state: {}]",
-                    record.id,
-                    record.agent.as_deref().unwrap_or("default"),
-                    record.branch,
-                    record.state
-                ),
-                diff_summary: None,
-            },
-            None => ServerResponse::Error(format!("Unknown subtask {id}.")),
-        },
-        ClientMessage::Legacy(_) => ServerResponse::Error("Unexpected legacy message.".into()),
-    }
 }
 
 static SOCKET: OnceLock<PathBuf> = OnceLock::new();
@@ -201,22 +78,12 @@ pub fn listen(
                 if reader.read_line(&mut line).is_err() {
                     continue;
                 }
-                let encoded_reply = if let Ok(message) = serde_json::from_str::<Message>(&line) {
-                    let reply = dispatch_legacy_message(message, &send);
-                    serde_json::to_string(&reply).unwrap_or_else(|_| "\"error\"".into())
-                } else if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&line) {
-                    let response = match client_msg {
-                        ClientMessage::Legacy(message) => {
-                            ServerResponse::Ack(dispatch_legacy_message(message, &send))
-                        }
-                        other => handle_subtask_message(other),
-                    };
-                    serde_json::to_string(&response)
-                        .unwrap_or_else(|_| "{\"Error\":\"serialization failed\"}".into())
-                } else {
-                    let err: Result<String, String> = Err("bad report".into());
-                    serde_json::to_string(&err).unwrap_or_else(|_| "\"error\"".into())
+                let reply: Result<String, String> = match serde_json::from_str::<Message>(&line) {
+                    Ok(message) => dispatch_legacy_message(message, &send),
+                    Err(_) => Err("bad report".into()),
                 };
+                let encoded_reply =
+                    serde_json::to_string(&reply).unwrap_or_else(|_| "\"error\"".into());
                 let _ = (&stream).write_all(format!("{encoded_reply}\n").as_bytes());
             }
         })?;
@@ -338,10 +205,6 @@ fn send(socket: &Path, message: &Message) -> Result<String, String> {
     send_json_line(socket, message)
 }
 
-fn send_client(socket: &Path, message: &ClientMessage) -> Result<ServerResponse, String> {
-    send_json_line(socket, message)
-}
-
 fn send_json_line<Req: serde::Serialize, Res: serde::de::DeserializeOwned>(
     socket: &Path,
     message: &Req,
@@ -394,10 +257,9 @@ fn describe_title() -> Value {
 fn describe() -> Value {
     json!({
         "name": TOOL,
-        "description": "Tell the user's app which Git worktree you are working in. Call this whenever you start \
-            making changes in a worktree other than a project folder itself (for example after `git worktree add`), \
-            once for each project folder involved, so the user's Changes panel shows that worktree for this thread. \
-            Call it with the project folder's own path to go back to it.",
+        "description": "Tell the app which Git worktree you are editing (e.g. after `git worktree add`), once per \
+            project folder, so the Changes panel tracks it for this thread. Pass the project folder's own path \
+            to return to it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -413,7 +275,7 @@ fn describe_prototypes() -> [Value; 2] {
     [
         json!({
             "name": PROTOTYPE_CREATE_TOOL,
-            "description": "Create and open a local prototype canvas for this thread's active project worktree. Use this before building a real app when the user asks for a proposed UX, mockup, screen flow, or pre-app concept. It creates only .chat/canvases/<name>/ with HTML screens and shared CSS; use synthetic roles/accounts for auth states and do not build real sign-in or collect credentials.",
+            "description": "Create and open an HTML/CSS mockup canvas in .chat/canvases/<name>/ for UX concepts (use synthetic roles, never real auth).",
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "Short canvas name, e.g. 'Team inbox'."},
                 "platform": {"type": "string", "enum": ["mobile", "web"], "description": "The intended canvas frame."}
@@ -421,111 +283,12 @@ fn describe_prototypes() -> [Value; 2] {
         }),
         json!({
             "name": PROTOTYPE_OPEN_TOOL,
-            "description": "Open an existing local prototype canvas in this thread's active project worktree. Use this when the user asks to continue or review a prototype that already exists; pass its canvas folder or display name, not a filesystem path.",
+            "description": "Open an existing prototype canvas in the active worktree by its folder or display name.",
             "inputSchema": {"type": "object", "properties": {
                 "canvas": {"type": "string", "description": "Existing canvas folder or display name."}
             }, "required": ["canvas"]}
         }),
     ]
-}
-
-fn describe_subtasks() -> [Value; 3] {
-    [
-        json!({
-            "name": SPAWN_SUBTASK_TOOL,
-            "description": "Spawn a bounded background subtask in an isolated worktree branch.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string", "description": "Concise task objective for the subtask."},
-                    "branch": {"type": "string", "description": "Git branch name for the subtask worktree."},
-                    "agent": {"type": "string", "description": "Optional agent profile/backend name."}
-                },
-                "required": ["task", "branch"]
-            }
-        }),
-        json!({
-            "name": STATUS_SUBTASK_TOOL,
-            "description": "Check the current execution state of a spawned subtask.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "Subtask identifier returned by spawn_subtask."}
-                },
-                "required": ["id"]
-            }
-        }),
-        json!({
-            "name": COLLECT_SUBTASK_TOOL,
-            "description": "Collect the final output and diff summary for a spawned subtask.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "Subtask identifier returned by spawn_subtask."}
-                },
-                "required": ["id"]
-            }
-        }),
-    ]
-}
-
-fn non_empty_arg(args: &Value, key: &str) -> Option<String> {
-    args[key]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-fn subtask_call(name: &str, thread: usize, args: &Value) -> Result<ClientMessage, String> {
-    match name {
-        SPAWN_SUBTASK_TOOL => match (non_empty_arg(args, "task"), non_empty_arg(args, "branch")) {
-            (Some(task), Some(branch)) => Ok(ClientMessage::SpawnSubtask {
-                thread,
-                task,
-                branch,
-                agent: non_empty_arg(args, "agent"),
-            }),
-            (None, _) => Err("`task` is required.".into()),
-            (_, None) => Err("`branch` is required.".into()),
-        },
-        STATUS_SUBTASK_TOOL => non_empty_arg(args, "id")
-            .map(|id| ClientMessage::StatusSubtask { thread, id })
-            .ok_or_else(|| "`id` is required.".into()),
-        COLLECT_SUBTASK_TOOL => non_empty_arg(args, "id")
-            .map(|id| ClientMessage::CollectSubtask { thread, id })
-            .ok_or_else(|| "`id` is required.".into()),
-        _ => Err(format!("Unknown tool {name}.")),
-    }
-}
-
-fn format_subtask_response(response: ServerResponse) -> Result<String, String> {
-    match response {
-        ServerResponse::Ack(res) => res,
-        ServerResponse::SubtaskSpawned { id, branch, agent } => Ok(match agent {
-            Some(agent) => format!("Spawned subtask {id} on branch {branch} with agent {agent}."),
-            None => format!("Spawned subtask {id} on branch {branch}."),
-        }),
-        ServerResponse::SubtaskStatus {
-            id,
-            state,
-            branch,
-            summary,
-        } => Ok(match summary {
-            Some(summary) => format!("Subtask {id} [{state}] on {branch}: {summary}"),
-            None => format!("Subtask {id} [{state}] on {branch}."),
-        }),
-        ServerResponse::SubtaskCollected {
-            id,
-            branch,
-            output,
-            diff_summary,
-        } => Ok(match diff_summary {
-            Some(diff) => format!("Collected {id} ({branch}):\n{output}\n\nDiff:\n{diff}"),
-            None => format!("Collected {id} ({branch}):\n{output}"),
-        }),
-        ServerResponse::Error(err) => Err(err),
-    }
 }
 
 fn prototype_call(name: &str, args: &Value) -> Result<PrototypeCall, String> {
@@ -551,6 +314,65 @@ fn prototype_call(name: &str, args: &Value) -> Result<PrototypeCall, String> {
     }
 }
 
+fn describe_query_codebase() -> Value {
+    json!({
+        "name": QUERY_CODEBASE_TOOL,
+        "description": "Run a zero-token ranked L0/L1 source lookup in the primary project folder. Prefer this over broad greps or multi-file reads when locating symbols or files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query, symbol names, or file topic to rank source files against."
+                },
+                "token_budget": {
+                    "type": "integer",
+                    "description": "Optional token budget for packed L0/L1 output (default 650, clamped to 150..=1800)."
+                },
+                "max_files": {
+                    "type": "integer",
+                    "description": "Optional maximum number of ranked files to include (default 6, clamped to 1..=12)."
+                }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
+fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
+    let Some(root) = folders.first() else {
+        return Err("No project folder is open for this thread.".to_owned());
+    };
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`query` is required.".to_owned())?;
+    let token_budget = args
+        .get("token_budget")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(650)
+        .clamp(150, 1800);
+    let max_files = args
+        .get("max_files")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(6)
+        .clamp(1, 12);
+
+    let packed = crate::codebase_index::pack_context(root, query, token_budget, max_files);
+    if packed.trim().is_empty() {
+        Ok(format!(
+            "No ranked matches found in {} for {query:?}. Try broader symbol or file identifiers.",
+            root.display()
+        ))
+    } else {
+        Ok(packed)
+    }
+}
+
 /// Answer one JSON-RPC message; `None` for notifications.
 fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) -> Option<Value> {
     let id = message.get("id")?.clone();
@@ -567,20 +389,34 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             if !folders.is_empty() {
                 tools.push(describe());
                 tools.extend(describe_prototypes());
-                tools.extend(describe_subtasks());
+                tools.push(describe_query_codebase());
+            }
+            if folders.len() > 1 {
+                tools.extend(crate::companion::describe_tools());
             }
             json!({"tools": tools})
         }
+        "tools/call" if message["params"]["name"] == QUERY_CODEBASE_TOOL => {
+            let outcome = handle_query_codebase(&message["params"]["arguments"], folders);
+            tool_result(outcome)
+        }
         "tools/call"
-            if matches!(
-                message["params"]["name"].as_str(),
-                Some(SPAWN_SUBTASK_TOOL | STATUS_SUBTASK_TOOL | COLLECT_SUBTASK_TOOL)
-            ) =>
+            if message["params"]["name"]
+                .as_str()
+                .is_some_and(crate::companion::is_companion_tool) =>
         {
             let name = message["params"]["name"].as_str().unwrap_or_default();
-            let outcome = subtask_call(name, thread, &message["params"]["arguments"])
-                .and_then(|msg| send_client(socket, &msg))
-                .and_then(format_subtask_response);
+            let outcome = crate::companion::handle_tool_call(
+                name,
+                &message["params"]["arguments"],
+                folders,
+            )
+            .map(|(text, maybe_edited_root)| {
+                if let Some(folder) = maybe_edited_root {
+                    let _ = send(socket, &Message::RefreshRepo { folder });
+                }
+                text
+            });
             tool_result(outcome)
         }
         "tools/call"
@@ -768,11 +604,18 @@ mod tests {
                 TOOL,
                 PROTOTYPE_CREATE_TOOL,
                 PROTOTYPE_OPEN_TOOL,
-                SPAWN_SUBTASK_TOOL,
-                STATUS_SUBTASK_TOOL,
-                COLLECT_SUBTASK_TOOL,
+                QUERY_CODEBASE_TOOL,
             ]
         );
+        for schema in list["result"]["tools"].as_array().unwrap() {
+            let desc = schema["description"].as_str().unwrap();
+            assert!(
+                desc.len() <= 300,
+                "tool `{}` description should stay concise, got {} chars: {desc}",
+                schema["name"],
+                desc.len()
+            );
+        }
         let bare = handle(
             &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
             Path::new("/nope"),
@@ -827,101 +670,198 @@ mod tests {
     }
 
     #[test]
-    fn describes_and_validates_subtask_tools() {
-        let schemas = describe_subtasks();
-        assert_eq!(schemas.len(), 3);
-        assert_eq!(schemas[0]["name"], SPAWN_SUBTASK_TOOL);
-        assert_eq!(schemas[0]["inputSchema"]["required"], json!(["task", "branch"]));
-        assert_eq!(schemas[1]["name"], STATUS_SUBTASK_TOOL);
-        assert_eq!(schemas[1]["inputSchema"]["required"], json!(["id"]));
-        assert_eq!(schemas[2]["name"], COLLECT_SUBTASK_TOOL);
-        assert_eq!(schemas[2]["inputSchema"]["required"], json!(["id"]));
+    fn companion_tools_gated_on_extra_folders_and_sandboxed_in_mcp_handle() {
+        let base = std::env::temp_dir().join(format!("chat-wt-comp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary");
+        let companion = base.join("companion-lib");
+        std::fs::create_dir_all(primary.join("src")).unwrap();
+        std::fs::create_dir_all(companion.join("src")).unwrap();
+        std::fs::write(primary.join("src/main.rs"), "pub fn primary_entry() {}\n").unwrap();
+        std::fs::write(
+            companion.join("Cargo.toml"),
+            "[package]\nname = \"companion-lib\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            companion.join("src/tokens.rs"),
+            "pub struct TokenCache {\n    pub cap: usize,\n}\npub fn lookup_token() {}\n",
+        )
+        .unwrap();
 
-        assert_eq!(
-            subtask_call(
-                SPAWN_SUBTASK_TOOL,
-                7,
-                &json!({"task": "  Add tests  ", "branch": "feat/tests", "agent": "codex"})
-            ),
-            Ok(ClientMessage::SpawnSubtask {
-                thread: 7,
-                task: "Add tests".into(),
-                branch: "feat/tests".into(),
-                agent: Some("codex".into()),
-            })
+        let single = [primary.clone()];
+        let list_single = handle(
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}),
+            Path::new("/nope"),
+            1,
+            &single,
+        )
+        .unwrap();
+        let names_single: Vec<&str> = list_single["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names_single.contains(&"companion_repo_overview"));
+        assert!(!names_single.contains(&"query_companion_repo"));
+        assert!(!names_single.contains(&"read_companion_file"));
+        assert!(!names_single.contains(&"delegate_companion_edit"));
+
+        let multi = [primary.clone(), companion.clone()];
+        let list_multi = handle(
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}),
+            Path::new("/nope"),
+            1,
+            &multi,
+        )
+        .unwrap();
+        let names_multi: Vec<&str> = list_multi["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names_multi.contains(&"query_codebase"));
+        assert!(names_multi.contains(&"companion_repo_overview"));
+        assert!(names_multi.contains(&"query_companion_repo"));
+        assert!(names_multi.contains(&"read_companion_file"));
+        assert!(names_multi.contains(&"delegate_companion_edit"));
+        for schema in list_multi["result"]["tools"].as_array().unwrap() {
+            let desc = schema["description"].as_str().unwrap();
+            assert!(
+                desc.len() <= 280,
+                "tool `{}` description exceeds 280 chars ({}): {desc}",
+                schema["name"],
+                desc.len()
+            );
+        }
+
+        let overview = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "companion_repo_overview", "arguments": {}}
+            }),
+            Path::new("/nope"),
+            1,
+            &multi,
+        )
+        .unwrap();
+        assert_eq!(overview["result"]["isError"], false);
+        assert!(
+            overview["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("companion-lib")
         );
-        assert_eq!(
-            subtask_call(
-                SPAWN_SUBTASK_TOOL,
-                7,
-                &json!({"task": "Add tests", "branch": "feat/tests", "agent": "  "})
-            ),
-            Ok(ClientMessage::SpawnSubtask {
-                thread: 7,
-                task: "Add tests".into(),
-                branch: "feat/tests".into(),
-                agent: None,
-            })
+
+        let query = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_companion_repo",
+                    "arguments": {"repo": "companion-lib", "query": "TokenCache lookup_token"}
+                }
+            }),
+            Path::new("/nope"),
+            1,
+            &multi,
+        )
+        .unwrap();
+        assert_eq!(query["result"]["isError"], false);
+        assert!(
+            query["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("src/tokens.rs")
         );
-        assert!(subtask_call(SPAWN_SUBTASK_TOOL, 7, &json!({"task": "x"})).is_err());
-        assert!(subtask_call(STATUS_SUBTASK_TOOL, 7, &json!({"id": "  "})).is_err());
-        assert_eq!(
-            subtask_call(COLLECT_SUBTASK_TOOL, 7, &json!({"id": "subtask-7-1"})),
-            Ok(ClientMessage::CollectSubtask {
-                thread: 7,
-                id: "subtask-7-1".into(),
-            })
-        );
+
+        let rejected = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_companion_repo",
+                    "arguments": {"repo": primary.to_string_lossy(), "query": "primary_entry"}
+                }
+            }),
+            Path::new("/nope"),
+            1,
+            &multi,
+        )
+        .unwrap();
+        assert_eq!(rejected["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn serializes_client_message_and_server_response_and_handles_subtasks() {
-        let req = ClientMessage::SpawnSubtask {
-            thread: 3,
-            task: "Refactor parser".into(),
-            branch: "pstack/parser".into(),
-            agent: Some("claude".into()),
-        };
-        let encoded = serde_json::to_string(&req).unwrap();
-        let decoded: ClientMessage = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, req);
+    fn query_codebase_ranks_primary_repo_and_validates_args() {
+        let base = std::env::temp_dir().join(format!("chat-wt-qc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary");
+        std::fs::create_dir_all(primary.join("src")).unwrap();
+        std::fs::write(
+            primary.join("src/rate_limit.rs"),
+            "pub struct LeakyBucket {\n    pub capacity: usize,\n}\npub fn refill_bucket() {}\n",
+        )
+        .unwrap();
+        std::fs::write(primary.join("src/other.rs"), "pub fn unrelated_helper() {}\n").unwrap();
 
-        let spawned = handle_subtask_message(decoded);
-        let id = match &spawned {
-            ServerResponse::SubtaskSpawned { id, branch, agent } => {
-                assert_eq!(branch, "pstack/parser");
-                assert_eq!(agent.as_deref(), Some("claude"));
-                id.clone()
-            }
-            other => panic!("unexpected response: {other:?}"),
-        };
+        let folders = [primary.clone()];
+        let ok = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": QUERY_CODEBASE_TOOL,
+                    "arguments": {"query": "LeakyBucket refill_bucket", "token_budget": 99999, "max_files": 99}
+                }
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        let text = ok["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("src/rate_limit.rs"));
+        assert!(text.contains("LeakyBucket"));
 
-        let resp_json = serde_json::to_string(&spawned).unwrap();
-        let resp_decoded: ServerResponse = serde_json::from_str(&resp_json).unwrap();
-        assert_eq!(resp_decoded, spawned);
+        let missing_query = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": QUERY_CODEBASE_TOOL, "arguments": {"query": "   "}}
+            }),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(missing_query["result"]["isError"], true);
 
-        let status = handle_subtask_message(ClientMessage::StatusSubtask {
-            thread: 3,
-            id: id.clone(),
-        });
-        assert!(matches!(
-            status,
-            ServerResponse::SubtaskStatus { ref state, .. } if state == "queued"
-        ));
+        let no_folder = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": QUERY_CODEBASE_TOOL, "arguments": {"query": "LeakyBucket"}}
+            }),
+            Path::new("/nope"),
+            1,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(no_folder["result"]["isError"], true);
 
-        let collected = handle_subtask_message(ClientMessage::CollectSubtask {
-            thread: 3,
-            id: id.clone(),
-        });
-        assert!(matches!(
-            collected,
-            ServerResponse::SubtaskCollected { ref branch, .. } if branch == "pstack/parser"
-        ));
-
-        let missing = handle_subtask_message(ClientMessage::StatusSubtask {
-            thread: 3,
-            id: "missing-id".into(),
-        });
-        assert!(matches!(missing, ServerResponse::Error(_)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

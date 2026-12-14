@@ -16,6 +16,7 @@ fn side_glyph(side: Side) -> Icon {
         Side::Files => Glyph::Files.into(),
         Side::Budget => Glyph::Gauge.into(),
         Side::Skills => Glyph::Sparkle.into(),
+        Side::Companions => Glyph::Link.into(),
     }
 }
 
@@ -107,6 +108,13 @@ static CODEBASE_INDEX_UI_CACHE: std::sync::OnceLock<
 static CODEBASE_INDEX_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
     std::sync::OnceLock::new();
 
+pub(super) fn invalidate_codebase_index_ui_cache(root: &Path) {
+    if let Some(cache) = CODEBASE_INDEX_UI_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(root);
+    }
+}
+
 fn docs_dir_mtime(root: &Path) -> Option<std::time::SystemTime> {
     let docs_dir = root.join(".codebase-indexer").join("docs");
     let mut latest = std::fs::metadata(&docs_dir).ok().and_then(|m| m.modified().ok());
@@ -132,9 +140,17 @@ impl Workspace {
     ) {
         let weak = cx.entity().downgrade();
         let build: popover::Builder = Rc::new(move |_| {
+            let background = weak.clone();
             let current = weak.clone();
             let fresh = weak.clone();
             vec![
+                crate::menu::Entry::Item(crate::menu::Item::new("In background").on_click(
+                    move |_, cx| {
+                        let _ = background.update(cx, |s, cx| {
+                            s.index_primary_docs_headless(true, cx);
+                        });
+                    },
+                )),
                 crate::menu::Entry::Item(crate::menu::Item::new("In current session").on_click(
                     move |window, cx| {
                         let _ = current.update(cx, |s, cx| {
@@ -159,6 +175,7 @@ impl Workspace {
             return None;
         }
         let root = self.current_project().path.as_deref()?;
+        let indexing_docs = crate::companion::is_indexing_docs(root);
         let head_sha = crate::context_pack::read_head_sha(root);
         let docs_mtime = docs_dir_mtime(root);
 
@@ -220,7 +237,65 @@ impl Workspace {
                     })
                     .detach();
                 }
-                return None;
+                if !indexing_docs {
+                    return None;
+                }
+                let colors = palette(cx);
+                let card_bg = blend(colors.background, colors.panel, 0.45);
+                return Some(
+                    col().px_3().pt_2().pb_1().child(
+                        row()
+                            .id("codebase-index-status")
+                            .px(px(10.))
+                            .py(px(7.))
+                            .gap(px(6.))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(colors.corner(8.)))
+                            .bg(rgb(card_bg))
+                            .border_1()
+                            .border_color(rgb(colors.row_border))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(colors.amber)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("Indexing codebase…"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("codebase-index-action")
+                                    .flex_shrink_0()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(colors.corner(5.)))
+                                    .bg(rgb(colors.amber_tint))
+                                    .border_1()
+                                    .border_color(Hsla::from(rgb(colors.amber)).opacity(0.24))
+                                    .text_size(px(crate::theme::scaled_ui(10.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.amber))
+                                    .child("Indexing…"),
+                            ),
+                    ),
+                );
             }
         };
         let colors = palette(cx);
@@ -234,8 +309,14 @@ impl Workspace {
             crate::codebase_index::IndexVerdict::Skip => return None,
             crate::codebase_index::IndexVerdict::Fresh { docs_count } => {
                 let warming = drift_pct >= 55;
-                let bar_color = if warming { colors.amber } else { colors.green };
-                let tip = if changed_count == 0 {
+                let bar_color = if indexing_docs || warming {
+                    colors.amber
+                } else {
+                    colors.green
+                };
+                let tip = if indexing_docs {
+                    "Updating codebase index docs in background…".to_string()
+                } else if changed_count == 0 {
                     format!(
                         "{docs_count} index docs fresh (0/{threshold} files changed) · reaches 100% when re-index is needed"
                     )
@@ -245,13 +326,49 @@ impl Workspace {
                     )
                 };
                 let fill_ratio = (drift_pct as f32 / 100.).clamp(0., 1.);
+                let action_pill = if indexing_docs {
+                    div()
+                        .id("codebase-index-fresh-action")
+                        .debug_selector(|| "codebase-index-fresh-action".into())
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(colors.corner(5.)))
+                        .bg(rgb(colors.amber_tint))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(colors.amber)).opacity(0.24))
+                        .text_size(px(crate::theme::scaled_ui(10.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.amber))
+                        .child("Indexing…")
+                } else {
+                    div()
+                        .id("codebase-index-fresh-action")
+                        .debug_selector(|| "codebase-index-fresh-action".into())
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(colors.corner(5.)))
+                        .cursor_pointer()
+                        .bg(rgb(colors.panel))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .text_size(px(crate::theme::scaled_ui(10.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.muted))
+                        .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                        .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                            s.open_codebase_reindex_menu(ev.position(), window, cx);
+                        }))
+                        .child("Re-index")
+                };
                 col()
                     .id("codebase-index-status")
                     .debug_selector(|| "codebase-index-fresh".into())
                     .px(px(10.))
                     .py(px(7.))
                     .gap(px(5.))
-                    .rounded(px(8.))
+                    .rounded(px(colors.corner(8.)))
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -276,7 +393,11 @@ impl Workspace {
                                     .text_size(px(crate::theme::scaled_ui(10.5)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(colors.text))
-                                    .child(format!("Codebase indexed · {docs_count} docs")),
+                                    .child(if indexing_docs {
+                                        "Indexing codebase…".to_string()
+                                    } else {
+                                        format!("Codebase indexed · {docs_count} docs")
+                                    }),
                             )
                             .child(
                                 div()
@@ -286,27 +407,7 @@ impl Workspace {
                                     .text_color(rgb(if warming { colors.amber } else { colors.muted }))
                                     .child(format!("{drift_pct}%")),
                             )
-                            .child(
-                                div()
-                                    .id("codebase-index-fresh-action")
-                                    .debug_selector(|| "codebase-index-fresh-action".into())
-                                    .flex_shrink_0()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .bg(rgb(colors.panel))
-                                    .border_1()
-                                    .border_color(rgb(colors.border))
-                                    .text_size(px(crate::theme::scaled_ui(10.)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.muted))
-                                    .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                                    .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
-                                        s.open_codebase_reindex_menu(ev.position(), window, cx);
-                                    }))
-                                    .child("Re-index"),
-                            ),
+                            .child(action_pill),
                     )
                     .child(
                         div()
@@ -330,16 +431,56 @@ impl Workspace {
                 docs_count,
                 changed_files,
             } => {
-                let tip = format!(
-                    "{changed_files} source files changed (100% of {threshold}-file drift budget) · {docs_count} stale docs paused until re-indexed to prevent hallucinations"
-                );
+                let tip = if indexing_docs {
+                    "Updating codebase index docs in background…".to_string()
+                } else {
+                    format!(
+                        "{changed_files} source files changed (100% of {threshold}-file drift budget) · {docs_count} stale docs paused until re-indexed to prevent hallucinations"
+                    )
+                };
+                let action_pill = if indexing_docs {
+                    div()
+                        .id("codebase-index-action")
+                        .debug_selector(|| "codebase-index-action".into())
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(colors.corner(5.)))
+                        .bg(rgb(colors.amber_tint))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(colors.amber)).opacity(0.24))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.amber))
+                        .child("Indexing…")
+                } else {
+                    div()
+                        .id("codebase-index-action")
+                        .debug_selector(|| "codebase-index-action".into())
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(colors.corner(5.)))
+                        .cursor_pointer()
+                        .bg(rgb(colors.panel))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.amber))
+                        .hover(|h| h.bg(rgb(colors.hover)))
+                        .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                            s.open_codebase_reindex_menu(ev.position(), window, cx);
+                        }))
+                        .child("Re-index")
+                };
                 col()
                     .id("codebase-index-status")
                     .debug_selector(|| "codebase-index-stale".into())
                     .px(px(10.))
                     .py(px(7.))
                     .gap(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(colors.corner(8.)))
                     .bg(rgb(colors.amber_tint))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -371,30 +512,14 @@ impl Workspace {
                                             .text_size(px(crate::theme::scaled_ui(10.5)))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(colors.amber))
-                                            .child("Needs re-index · 100%"),
+                                            .child(if indexing_docs {
+                                                "Indexing codebase…"
+                                            } else {
+                                                "Needs re-index · 100%"
+                                            }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("codebase-index-action")
-                                    .debug_selector(|| "codebase-index-action".into())
-                                    .flex_shrink_0()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .bg(rgb(colors.panel))
-                                    .border_1()
-                                    .border_color(rgb(colors.border))
-                                    .text_size(px(crate::theme::scaled_ui(10.5)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.amber))
-                                    .hover(|h| h.bg(rgb(colors.hover)))
-                                    .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
-                                        s.open_codebase_reindex_menu(ev.position(), window, cx);
-                                    }))
-                                    .child("Re-index"),
-                            ),
+                            .child(action_pill),
                     )
                     .child(
                         div()
@@ -414,15 +539,63 @@ impl Workspace {
             }
             crate::codebase_index::IndexVerdict::Eligible { supplement } => {
                 let files = report.stats.source_files;
-                let files_label = if files == 1 {
+                let files_label = if indexing_docs {
+                    "Indexing codebase…".to_string()
+                } else if files == 1 {
                     "1 source file".to_string()
                 } else {
                     format!("{files} source files")
                 };
-                let btn_label = if supplement {
+                let btn_label = if indexing_docs {
+                    "Indexing…"
+                } else if supplement {
                     "Supplement Index"
                 } else {
                     "Index Codebase"
+                };
+                let action_btn = if indexing_docs {
+                    div()
+                        .id("codebase-index-action")
+                        .debug_selector(|| "codebase-index-action".into())
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(colors.corner(5.)))
+                        .bg(rgb(colors.amber_tint))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(colors.amber)).opacity(0.24))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.amber))
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Generating codebase index docs in background…")
+                                .build(w, cx)
+                        })
+                        .child(btn_label)
+                } else {
+                    div()
+                        .id("codebase-index-action")
+                        .debug_selector(|| "codebase-index-action".into())
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(colors.corner(5.)))
+                        .cursor_pointer()
+                        .bg(rgb(colors.hover))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text))
+                        .hover(|h| h.bg(rgb(colors.selected)))
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Generate index docs in background (zero foreground tokens)")
+                                .build(w, cx)
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.index_primary_docs_headless(false, cx);
+                        }))
+                        .child(btn_label)
                 };
                 row()
                     .id("codebase-index-status")
@@ -432,7 +605,7 @@ impl Workspace {
                     .gap(px(6.))
                     .items_center()
                     .justify_between()
-                    .rounded(px(8.))
+                    .rounded(px(colors.corner(8.)))
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -445,7 +618,11 @@ impl Workspace {
                             .child(
                                 icon(Glyph::FileCode)
                                     .size(px(12.))
-                                    .text_color(rgb(colors.muted)),
+                                    .text_color(rgb(if indexing_docs {
+                                        colors.amber
+                                    } else {
+                                        colors.muted
+                                    })),
                             )
                             .child(
                                 div()
@@ -453,31 +630,15 @@ impl Workspace {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(crate::theme::scaled_ui(10.5)))
-                                    .text_color(rgb(colors.muted))
+                                    .text_color(rgb(if indexing_docs {
+                                        colors.text
+                                    } else {
+                                        colors.muted
+                                    }))
                                     .child(files_label),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("codebase-index-action")
-                            .debug_selector(|| "codebase-index-action".into())
-                            .flex_shrink_0()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(rgb(colors.hover))
-                            .border_1()
-                            .border_color(rgb(colors.border))
-                            .text_size(px(crate::theme::scaled_ui(10.5)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.text))
-                            .hover(|h| h.bg(rgb(colors.selected)))
-                            .on_click(
-                                cx.listener(|s, _, window, cx| s.index_codebase(window, cx)),
-                            )
-                            .child(btn_label),
-                    )
+                    .child(action_btn)
             }
         };
 
@@ -966,7 +1127,7 @@ fn context_analytics_card(colors: Palette, a: &ThreadAnalytics) -> Div {
         .when(!a.top_spikes.is_empty(), |s| s.child(spike_rows));
 
     col()
-        .rounded(px(9.))
+        .rounded(px(colors.corner(9.)))
         .bg(rgb(card_bg))
         .border_1()
         .border_color(rgb(colors.row_border))
@@ -1020,7 +1181,7 @@ fn item(colors: Palette, lead: impl IntoElement, name: &str, note: impl IntoElem
         .mx_2()
         .px_2()
         .gap_2()
-        .rounded(px(7.))
+        .rounded(px(colors.corner(7.)))
         .child(lead)
         .child(
             line_with_detail(file.to_string(), (!dir.is_empty()).then(|| (dir.to_string().into(), rgb(colors.quiet).into())), 18.)
@@ -1030,85 +1191,543 @@ fn item(colors: Palette, lead: impl IntoElement, name: &str, note: impl IntoElem
         .child(note)
 }
 
+fn companion_status_pill(
+    colors: Palette,
+    index: usize,
+    folder: PathBuf,
+    state: &crate::companion::CompanionReadyState,
+    cx: &mut Context<Workspace>,
+) -> Stateful<Div> {
+    let (dot_color, fg, bg, text, tip, clickable) = match state {
+        crate::companion::CompanionReadyState::Warming => (
+            colors.amber,
+            colors.amber,
+            colors.amber_tint,
+            "Warming".to_string(),
+            "Scanning companion repository symbols…".to_string(),
+            false,
+        ),
+        crate::companion::CompanionReadyState::IndexingDocs => (
+            colors.amber,
+            colors.amber,
+            colors.amber_tint,
+            "Indexing…".to_string(),
+            "Generating companion index docs in background…".to_string(),
+            false,
+        ),
+        crate::companion::CompanionReadyState::L0Ready { files } => (
+            colors.blue,
+            colors.blue,
+            colors.blue_tint,
+            format!("L0 · {files}f"),
+            "Zero-token Rust symbol index ready · click to generate deep index docs in background"
+                .to_string(),
+            true,
+        ),
+        crate::companion::CompanionReadyState::DocsFresh {
+            docs_count,
+            drift_pct,
+        } => (
+            colors.green,
+            colors.green,
+            colors.green_tint,
+            format!("Docs · {docs_count}"),
+            format!("{docs_count} companion index docs fresh ({drift_pct}% drift)"),
+            false,
+        ),
+        crate::companion::CompanionReadyState::DocsStale { docs_count } => (
+            colors.amber,
+            colors.amber,
+            colors.amber_tint,
+            "Stale".to_string(),
+            format!("{docs_count} companion index docs stale · click to refresh in background"),
+            true,
+        ),
+    };
+
+    div()
+        .id(("companion-status", index))
+        .flex_shrink_0()
+        .h(px(18.))
+        .px(px(5.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(px(colors.corner(5.)))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(Hsla::from(rgb(fg)).opacity(0.24))
+        .text_color(rgb(fg))
+        .font_family(mono())
+        .text_size(px(crate::theme::scaled_mono(10.)))
+        .font_weight(FontWeight::MEDIUM)
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .when(clickable, |s| {
+            s.cursor_pointer().on_click(cx.listener(move |s, _, _, cx| {
+                s.index_companion_docs_headless(folder.clone(), cx);
+            }))
+        })
+        .child(div().size(px(5.)).flex_shrink_0().rounded_full().bg(rgb(dot_color)))
+        .child(text)
+}
+
 impl Workspace {
-    /// The folders the project spans, each with the branch it has checked out.
+    fn open_companion_picker_menu(
+        &mut self,
+        project: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .dismissed
+            .take()
+            .is_some_and(|(a, at)| a == "add-folder" && at.elapsed() < Duration::from_millis(400))
+        {
+            return;
+        }
+        let Some(primary_root) = self.projects.get(project).and_then(|p| p.path.clone()) else {
+            return;
+        };
+        let roots = self.projects[project].roots();
+        let siblings = crate::companion::discover_sibling_repos(&primary_root, &roots);
+        let weak = cx.entity().downgrade();
+        let build: popover::Builder = Rc::new(move |cx| {
+            let Some(ws_entity) = weak.upgrade() else {
+                return Vec::new();
+            };
+            let ws = ws_entity.read(cx);
+            let linked_folders: Vec<PathBuf> = ws
+                .projects
+                .get(project)
+                .map(|p| p.folders.clone())
+                .unwrap_or_default();
+            let at_limit = linked_folders.len() >= crate::companion::MAX_COMPANION_REPOS;
+
+            let mut entries = Vec::new();
+            if at_limit {
+                entries.push(crate::menu::Entry::Label(
+                    format!(
+                        "Limit reached ({}/{}) — unlink a repo first",
+                        linked_folders.len(),
+                        crate::companion::MAX_COMPANION_REPOS
+                    )
+                    .into(),
+                ));
+            }
+            let mut registered_paths: Vec<PathBuf> = Vec::new();
+            let mut project_items = Vec::new();
+            for (idx, p) in ws.projects.iter().enumerate() {
+                if idx == project {
+                    continue;
+                }
+                let Some(path) = p.path.clone() else {
+                    continue;
+                };
+                if ws.hidden_projects.contains(&path) {
+                    continue;
+                }
+                registered_paths.push(path.clone());
+                let linked = linked_folders.iter().any(|f| same_folder(f, &path));
+                let target = weak.clone();
+                let click_path = path.clone();
+                let label = if linked {
+                    format!("✓ {} {}", p.emoji, p.name)
+                } else {
+                    format!("{} {}", p.emoji, p.name)
+                };
+                project_items.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(label)
+                        .checked(linked)
+                        .disabled(at_limit && !linked)
+                        .on_click(move |_, cx| {
+                            let _ = target.update(cx, |s, cx| {
+                                s.toggle_companion_folder(project, click_path.clone(), cx);
+                            });
+                        }),
+                ));
+            }
+            if !project_items.is_empty() {
+                entries.push(crate::menu::Entry::Label("Projects".into()));
+                entries.extend(project_items);
+            }
+
+            let mut sibling_items = Vec::new();
+            for sibling in &siblings {
+                if registered_paths.iter().any(|p| same_folder(p, sibling)) {
+                    continue;
+                }
+                if sibling_items.len() >= 8 {
+                    break;
+                }
+                let linked = linked_folders.iter().any(|f| same_folder(f, sibling));
+                let target = weak.clone();
+                let click_path = sibling.clone();
+                let name = crate::model::folder_name(sibling);
+                let label = if linked {
+                    format!("✓ {name}")
+                } else {
+                    format!("⊕ {name}")
+                };
+                sibling_items.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(label)
+                        .checked(linked)
+                        .disabled(at_limit && !linked)
+                        .on_click(move |_, cx| {
+                            let _ = target.update(cx, |s, cx| {
+                                s.toggle_companion_folder(project, click_path.clone(), cx);
+                            });
+                        }),
+                ));
+            }
+            if !sibling_items.is_empty() {
+                entries.push(crate::menu::Entry::Label("Sibling Repos".into()));
+                entries.extend(sibling_items);
+            }
+
+            if !entries.is_empty() {
+                entries.push(crate::menu::Entry::Separator);
+            }
+            let browse = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Browse Folder…")
+                    .icon(Glyph::FolderPlus)
+                    .disabled(at_limit)
+                    .on_click(move |window, cx| {
+                        let _ = browse.update(cx, |s, cx| {
+                            s.add_folders(project, window, cx);
+                        });
+                    }),
+            ));
+            entries
+        });
+        self.open_popover(
+            true,
+            "add-folder",
+            position,
+            Corner::TopRight,
+            260.,
+            Some("Filter repos…"),
+            build,
+            window,
+            cx,
+        );
+    }
+
+    /// The primary project folder shown in the Context tab.
     fn folders_section(&self, cx: &mut Context<Self>) -> Option<Div> {
         let colors = palette(cx);
         let project = self.current_project();
         project.path.as_ref()?;
-        let index = self.project;
         let roots = project.roots();
-        let mut rows = col();
-        for (i, root) in roots.iter().enumerate() {
-            let branch = self.git_snapshots.get(root).and_then(|s| s.as_ref().ok()).map(|s| s.branch.clone());
-            let group = SharedString::from(format!("folder-{i}"));
-            let folder = root.clone();
-            rows = rows.child(
-                item(
-                    colors,
-                    icon(IconName::Folder).text_color(rgb(colors.muted)),
-                    &tilde(root),
-                    row()
-                        .gap_1()
-                        .when_some(branch, |s, branch| s.child(branch_chip(colors, branch).max_w(px(120.))))
-                        .when(i > 0, |s| {
-                            // Only added folders can go; the main one is the project.
-                            s.child(
-                                div()
-                                    .opacity(0.)
-                                    .group_hover(group.clone(), |s| s.opacity(1.))
-                                    .child(
-                                        compact_icon_button(
-                                            colors,
-                                            ("remove-folder", i),
-                                            IconName::Close,
-                                            "Remove from project",
-                                        )
-                                        .on_click(cx.listener(move |s, _, _, cx| s.remove_folder(index, &folder, cx))),
-                                ),
-                            )
-                        }),
-                )
-                .id(("folder", i))
-                .group(group)
-                .hover(|s| s.bg(rgb(colors.hover))),
-            );
-        }
+        let primary = &roots[0];
+        let primary_branch = self
+            .git_snapshots
+            .get(primary)
+            .and_then(|s| s.as_ref().ok())
+            .map(|s| s.branch.clone());
+        let companion_count = roots.len().saturating_sub(1);
+
+        let primary_row = item(
+            colors,
+            icon(IconName::Folder).text_color(rgb(colors.muted)),
+            &tilde(primary),
+            row()
+                .gap_1()
+                .when_some(primary_branch, |s, branch| {
+                    s.child(branch_chip(colors, branch).max_w(px(120.)))
+                }),
+        )
+        .id(("folder", 0usize))
+        .hover(|s| s.bg(rgb(colors.hover)));
+
         Some(
             col()
                 .child(
                     row()
                         .h(px(30.))
-                        .pl_3()
-                        .pr_1()
+                        .px_3()
                         .gap_2()
                         .text_size(px(crate::theme::scaled_ui(12.)))
                         .text_color(rgb(colors.muted))
-                        .child("Folders")
-                        .child(count_badge(colors, roots.len()))
+                        .child("Workspace")
                         .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
-                        .child(
+                        .when(companion_count > 0, |s| {
+                            s.child(
+                                row()
+                                    .id("jump-to-companions")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .rounded(px(colors.corner(6.)))
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.blue_tint))
+                                    .text_color(rgb(colors.blue))
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .hover(|s| s.bg(rgb(colors.hover)))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.side = Side::Companions;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Glyph::Link).size(px(11.)))
+                                    .child(format!(
+                                        "{companion_count}/{}",
+                                        crate::companion::MAX_COMPANION_REPOS
+                                    )),
+                            )
+                        }),
+                )
+                .child(primary_row),
+        )
+    }
+
+    /// Dedicated section for linked companion repositories and multi-repo indexing.
+    fn companions_page(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let project = self.current_project();
+        if project.path.is_none() {
+            return col().p_3().child(
+                div()
+                    .p_3()
+                    .rounded(px(colors.corner(9.)))
+                    .bg(rgb(blend(colors.background, colors.panel, 0.45)))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.muted))
+                    .child("Open a project folder to link companion repositories."),
+            );
+        }
+
+        let index = self.project;
+        let roots = project.roots();
+        let companion_count = roots.len().saturating_sub(1);
+        let max_companions = crate::companion::MAX_COMPANION_REPOS;
+        let at_limit = companion_count >= max_companions;
+
+        let mut companion_rows = col();
+        for (i, root) in roots.iter().enumerate().skip(1) {
+            let cached = crate::companion::cached_status_nonblocking(root);
+            if cached.is_none() {
+                self.warm_companion_repo(root.clone(), cx);
+            }
+            let (name, stack, state) = match cached {
+                Some(status) => (status.name, status.stack, status.state),
+                None => (
+                    crate::model::folder_name(root),
+                    String::new(),
+                    crate::companion::CompanionReadyState::Warming,
+                ),
+            };
+            let branch = self
+                .git_snapshots
+                .get(root)
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.branch.clone());
+            let group = SharedString::from(format!("folder-{i}"));
+            let remove_folder = root.clone();
+            let index_folder = root.clone();
+            let is_indexing = matches!(state, crate::companion::CompanionReadyState::IndexingDocs);
+            let row_tip = if stack.is_empty() {
+                tilde(root)
+            } else {
+                format!("{} · {stack}", tilde(root))
+            };
+
+            companion_rows = companion_rows.child(
+                row()
+                    .id(("folder", i))
+                    .relative()
+                    .h(px(32.))
+                    .mx_2()
+                    .px_2()
+                    .gap(px(6.))
+                    .rounded(px(colors.corner(7.)))
+                    .group(group.clone())
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .child(icon(Glyph::Link).text_color(rgb(colors.muted)))
+                    .child(
+                        div()
+                            .id(("companion-name", i))
+                            .flex_1()
+                            .min_w_0()
+                            .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
+                            .child(one_line(name, 18.).w_full()),
+                    )
+                    .child(companion_status_pill(colors, i, root.clone(), &state, cx))
+                    .when_some(branch, |s, branch| {
+                        s.child(
+                            branch_chip(colors, branch)
+                                .max_w(px(80.))
+                                .group_hover(group.clone(), |s| s.invisible()),
+                        )
+                    })
+                    .child(
+                        row()
+                            .absolute()
+                            .right(px(6.))
+                            .gap(px(2.))
+                            .px(px(2.))
+                            .rounded(px(colors.corner(6.)))
+                            .bg(rgb(colors.hover))
+                            .invisible()
+                            .group_hover(group, |s| s.visible())
+                            .when(!is_indexing, |s| {
+                                s.child(
+                                    compact_icon_button(
+                                        colors,
+                                        ("index-companion", i),
+                                        Glyph::Sparkle,
+                                        "Index companion docs in background (zero distraction)",
+                                    )
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.index_companion_docs_headless(index_folder.clone(), cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                compact_icon_button(
+                                    colors,
+                                    ("remove-folder", i),
+                                    IconName::Close,
+                                    "Remove from project",
+                                )
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.remove_folder(index, &remove_folder, cx);
+                                })),
+                            ),
+                    ),
+            );
+        }
+
+        let quota_bg = if at_limit { colors.amber_tint } else { colors.hover };
+        let quota_fg = if at_limit { colors.amber } else { colors.muted };
+        let card_bg = blend(colors.background, colors.panel, 0.45);
+
+        let mut page = col()
+            .pb_3()
+            .child(
+                row()
+                    .h(px(34.))
+                    .pl_3()
+                    .pr_2()
+                    .gap_2()
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.muted))
+                    .child("Companion Repos")
+                    .child(
+                        row()
+                            .h(px(18.))
+                            .px(px(6.))
+                            .items_center()
+                            .rounded(px(colors.corner(5.)))
+                            .bg(rgb(quota_bg))
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(quota_fg))
+                            .child(format!("{companion_count}/{max_companions}")),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
+                    .child(
+                        self.anchor(
+                            "add-folder",
                             compact_icon_button(
                                 colors,
                                 "add-folder",
                                 Glyph::FolderPlus,
-                                "Add a folder to this project",
+                                if at_limit {
+                                    "Limit of 3 companion repos reached"
+                                } else {
+                                    "Link a companion repository"
+                                },
                             )
-                            .on_click(
-                                cx.listener(move |s, _, window, cx| {
-                                    s.add_folders(index, window, cx)
-                                }),
-                            ),
+                            .when(at_limit, |s| s.opacity(0.4))
+                            .when(!at_limit, |s| {
+                                s.on_click(cx.listener(move |s, ev: &ClickEvent, window, cx| {
+                                    s.open_companion_picker_menu(index, ev.position(), window, cx);
+                                }))
+                            }),
                         ),
-                )
-                .child(rows),
-        )
+                    ),
+            );
+
+        if companion_count == 0 {
+            page = page.child(
+                col()
+                    .mx_3()
+                    .p_3()
+                    .gap(px(10.))
+                    .rounded(px(colors.corner(9.)))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .text_color(rgb(colors.muted))
+                            .child(format!(
+                                "Link up to {max_companions} companion repositories (backend, shared packages, docs) to warm zero-token L0 symbol indexes and build background docs without bloating thread context."
+                            )),
+                    )
+                    .child(
+                        row()
+                            .id("link-companion-empty-btn")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .gap(px(6.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(colors.corner(7.)))
+                            .cursor_pointer()
+                            .bg(rgb(colors.blue_tint))
+                            .border_1()
+                            .border_color(Hsla::from(rgb(colors.blue)).opacity(0.28))
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.blue))
+                            .hover(|s| s.bg(rgb(colors.hover)))
+                            .on_click(cx.listener(move |s, ev: &ClickEvent, window, cx| {
+                                s.open_companion_picker_menu(index, ev.position(), window, cx);
+                            }))
+                            .child(icon(Glyph::FolderPlus).size(px(13.)))
+                            .child("Link companion repo…"),
+                    ),
+            );
+        } else {
+            page = page.child(companion_rows);
+            if at_limit {
+                page = page.child(
+                    div()
+                        .mx_3()
+                        .mt(px(8.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(colors.corner(7.)))
+                        .bg(rgb(colors.amber_tint))
+                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .text_color(rgb(colors.amber))
+                        .child(format!(
+                            "Limit of {max_companions} companion repos reached. Remove one to link another."
+                        )),
+                );
+            }
+        }
+
+        page = page.child(self.companions_dev_servers_bar(cx));
+
+        page
     }
 
     fn context_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
-            return col();
+            return col()
+                .pb_3()
+                .children(self.folders_section(cx))
+                .children(self.codebase_index_row(cx));
         };
         let project = self.current_project();
         let meter = match thread.usage {
@@ -1237,7 +1856,7 @@ impl Workspace {
                                 .id("open-budget-tab")
                                 .px(px(6.))
                                 .py(px(2.))
-                                .rounded(px(5.))
+                                .rounded(px(colors.corner(5.)))
                                 .cursor_pointer()
                                 .text_size(px(crate::theme::scaled_ui(10.5)))
                                 .text_color(rgb(colors.blue))
@@ -1253,7 +1872,7 @@ impl Workspace {
                                 .id("open-skills-tab")
                                 .px(px(6.))
                                 .py(px(2.))
-                                .rounded(px(5.))
+                                .rounded(px(colors.corner(5.)))
                                 .cursor_pointer()
                                 .text_size(px(crate::theme::scaled_ui(10.5)))
                                 .text_color(rgb(colors.muted))
@@ -1448,8 +2067,10 @@ impl Workspace {
             );
         }
 
-        let highlight_compact =
-            audit.window_size > 0 && audit.used_tokens.saturating_mul(2) >= audit.window_size;
+        let bloat_warning = bloat_guard_warning(&audit);
+        let highlight_compact = (audit.window_size > 0
+            && audit.used_tokens.saturating_mul(2) >= audit.window_size)
+            || bloat_warning.is_some();
         let mut unloaded_skills_count = 0usize;
         let mut passive_skill_tokens = 0u64;
         for skill in &audit.available_skills {
@@ -1485,17 +2106,35 @@ impl Workspace {
             .border_b_1()
             .border_color(rgb(colors.row_border))
             .child(
-                row()
-                    .justify_between()
-                    .items_baseline()
-                    .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Token Depletion"))
+                col()
+                    .gap(px(2.))
                     .child(
-                        div()
-                            .font_family(crate::theme::mono())
-                            .text_size(px(crate::theme::scaled_ui(10.5)))
-                            .text_color(rgb(if highlight_compact { colors.blue } else { colors.muted }))
-                            .child(header_usage),
-                    ),
+                        row()
+                            .justify_between()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Token Depletion"))
+                            .child(
+                                div()
+                                    .font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .text_color(rgb(if highlight_compact { colors.blue } else { colors.muted }))
+                                    .child(header_usage),
+                            ),
+                    )
+                    .when_some(thread.cost.as_ref(), |c, (amount, currency)| {
+                        c.child(
+                            row()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::mono())
+                                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .child(money(*amount, currency)),
+                                ),
+                        )
+                    }),
             )
             .when(audit.total_represented() > 0, |s| {
                 s.child(div().mt(px(8.)).child(breakdown_bar(colors, &audit, 6., "sk-brk")))
@@ -1519,7 +2158,7 @@ impl Workspace {
                         .gap(px(6.))
                         .justify_between()
                         .items_center()
-                        .rounded(px(6.))
+                        .rounded(px(colors.corner(6.)))
                         .bg(rgb(colors.amber_tint))
                         .child(
                             div()
@@ -1552,6 +2191,44 @@ impl Workspace {
                         }),
                 )
             })
+            .when_some(bloat_warning, |s, warning| {
+                s.child(
+                    row()
+                        .id("budget-bloat-warning")
+                        .debug_selector(|| "budget-bloat-warning".into())
+                        .mt(px(8.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .gap(px(6.))
+                        .justify_between()
+                        .items_center()
+                        .rounded(px(colors.corner(6.)))
+                        .bg(rgb(colors.amber_tint))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.amber))
+                                .child(warning),
+                        )
+                        .child(
+                            div()
+                                .id("budget-bloat-handoff")
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.blue))
+                                .hover(|h| h.underline())
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.compact_and_continue(window, cx);
+                                }))
+                                .child("Handoff →"),
+                        ),
+                )
+            })
             .child(
                 row()
                     .mt(px(8.))
@@ -1564,7 +2241,7 @@ impl Workspace {
                             .justify_center()
                             .gap(px(6.))
                             .h(px(26.))
-                            .rounded(px(6.))
+                            .rounded(px(colors.corner(6.)))
                             .cursor_pointer()
                             .bg(rgb(if highlight_compact { colors.blue_tint } else { colors.hover }))
                             .border_1()
@@ -1595,7 +2272,7 @@ impl Workspace {
                             .justify_center()
                             .gap(px(6.))
                             .h(px(26.))
-                            .rounded(px(6.))
+                            .rounded(px(colors.corner(6.)))
                             .cursor_pointer()
                             .bg(rgb(colors.hover))
                             .border_1()
@@ -1631,7 +2308,7 @@ impl Workspace {
             let row_el = col()
                 .id(("ctx-drain", i))
                 .gap(px(3.))
-                .rounded(px(5.))
+                .rounded(px(colors.corner(5.)))
                 .when(path.is_some(), |s| s.cursor_pointer().hover(|h| h.bg(rgb(colors.hover))))
                 .when_some(path, |s, p| s.on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(p.clone()), cx))))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -1692,7 +2369,7 @@ impl Workspace {
             .pb_1()
             .child(
                 col()
-                    .rounded(px(9.))
+                    .rounded(px(colors.corner(9.)))
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -1725,7 +2402,7 @@ impl Workspace {
                 col()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(9.))
+                    .rounded(px(colors.corner(9.)))
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -1782,7 +2459,7 @@ impl Workspace {
         }
         let ztk_card = col().px_3().pt_2().pb_1().child(
             col()
-                .rounded(px(9.))
+                .rounded(px(colors.corner(9.)))
                 .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgb(colors.row_border))
@@ -1919,7 +2596,7 @@ impl Workspace {
                                     .justify_center()
                                     .gap(px(6.))
                                     .h(px(25.))
-                                    .rounded(px(6.))
+                                    .rounded(px(colors.corner(6.)))
                                     .cursor_pointer()
                                     .bg(rgb(colors.green_tint))
                                     .border_1()
@@ -1952,7 +2629,7 @@ impl Workspace {
                                     .justify_center()
                                     .gap(px(6.))
                                     .h(px(25.))
-                                    .rounded(px(6.))
+                                    .rounded(px(colors.corner(6.)))
                                     .cursor_pointer()
                                     .bg(rgb(colors.hover))
                                     .border_1()
@@ -1978,7 +2655,7 @@ impl Workspace {
                 .px(px(10.))
                 .py(px(9.))
                 .gap(px(6.))
-                .rounded(px(9.))
+                .rounded(px(colors.corner(9.)))
                 .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgb(colors.row_border))
@@ -2024,7 +2701,7 @@ impl Workspace {
                         .justify_center()
                         .gap(px(6.))
                         .h(px(26.))
-                        .rounded(px(6.))
+                        .rounded(px(colors.corner(6.)))
                         .cursor_pointer()
                         .bg(rgb(if copied { colors.green_tint } else { colors.hover }))
                         .border_1()
@@ -2088,7 +2765,7 @@ impl Workspace {
         let summary_strip = col().px_3().pt_3().pb_1().child(
             div()
                 .flex()
-                .rounded(px(9.))
+                .rounded(px(colors.corner(9.)))
                 .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgb(colors.row_border))
@@ -2228,7 +2905,7 @@ impl Workspace {
                                 .mr_2()
                                 .px(px(6.))
                                 .py(px(3.))
-                                .rounded(px(5.))
+                                .rounded(px(colors.corner(5.)))
                                 .cursor_pointer()
                                 .text_size(px(crate::theme::scaled_ui(10.)))
                                 .text_color(rgb(if disabled {
@@ -2350,7 +3027,7 @@ impl Workspace {
                                 .mr_2()
                                 .px(px(6.))
                                 .py(px(3.))
-                                .rounded(px(5.))
+                                .rounded(px(colors.corner(5.)))
                                 .cursor_pointer()
                                 .text_size(px(crate::theme::scaled_ui(10.)))
                                 .text_color(rgb(if disabled {
@@ -2384,7 +3061,7 @@ impl Workspace {
                             .id("toggle-skills-catalog")
                             .px(px(7.))
                             .py(px(3.))
-                            .rounded(px(5.))
+                            .rounded(px(colors.corner(5.)))
                             .cursor_pointer()
                             .text_size(px(crate::theme::scaled_ui(11.)))
                             .text_color(rgb(colors.blue))
@@ -2432,7 +3109,7 @@ impl Workspace {
                 .mt_2()
                 .p_2()
                 .gap(px(6.))
-                .rounded(px(8.))
+                .rounded(px(colors.corner(8.)))
                 .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgb(colors.row_border))
@@ -2455,7 +3132,7 @@ impl Workspace {
                         .debug_selector(|| "measure-skill-input-impact".into())
                         .px(px(7.))
                         .py(px(4.))
-                        .rounded(px(5.))
+                        .rounded(px(colors.corner(5.)))
                         .cursor_pointer()
                         .text_size(px(crate::theme::scaled_ui(10.5)))
                         .text_color(rgb(if running || measurement_key.is_none() {
@@ -2520,7 +3197,7 @@ impl Workspace {
                         })
                         .px(px(7.))
                         .py(px(3.))
-                        .rounded(px(5.))
+                        .rounded(px(colors.corner(5.)))
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgb(if is_active { colors.blue } else { colors.border }))
@@ -2551,7 +3228,7 @@ impl Workspace {
                     .px(px(10.))
                     .py(px(8.))
                     .gap(px(6.))
-                    .rounded(px(9.))
+                    .rounded(px(colors.corner(9.)))
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(colors.row_border))
@@ -2586,7 +3263,7 @@ impl Workspace {
         let sticky_header = col()
             .flex_shrink_0()
             .pb_2()
-            .bg(rgb(colors.background))
+            .bg(colors.shell_bg())
             .border_b_1()
             .border_color(rgb(colors.row_border))
             .child(summary_strip)
@@ -2705,7 +3382,7 @@ impl Workspace {
                     .pl(px(8. + depth as f32 * 14.))
                     .pr_2()
                     .gap(px(6.))
-                    .rounded(px(5.))
+                    .rounded(px(colors.corner(5.)))
                     .cursor_pointer()
                     .when(active, |s| s.bg(rgb(colors.selected)))
                     .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover))))
@@ -2789,6 +3466,8 @@ impl Workspace {
             }
         });
         let has_loaded_skills = loaded_skills_count > 0;
+        let companion_count = self.current_project().folders.len();
+        let has_companions = companion_count > 0;
         let copied_audit = self.audit_copied_at.is_some();
 
         let active_pill_bg = if colors.dark { colors.selected } else { colors.background };
@@ -2798,7 +3477,7 @@ impl Workspace {
             .items_center()
             .p(px(3.))
             .gap(px(2.))
-            .rounded(px(10.))
+            .rounded(px(colors.corner(10.)))
             .bg(rgb(colors.panel))
             .border_1()
             .border_color(rgb(colors.row_border))
@@ -2816,6 +3495,11 @@ impl Workspace {
                 Side::Budget | Side::Context => {
                     context_pct.map(|pct| (format!("{pct}%"), colors.hover, colors.muted))
                 }
+                Side::Companions if has_companions => Some((
+                    format!("{companion_count}/{}", crate::companion::MAX_COMPANION_REPOS),
+                    colors.blue_tint,
+                    colors.blue,
+                )),
                 _ => None,
             };
             let tip = match side {
@@ -2829,6 +3513,11 @@ impl Workspace {
                     Some(pct) => format!("{} ({pct}%) · ⌘ {}", side.title(), i + 1),
                     None => format!("{} · ⌘ {}", side.title(), i + 1),
                 },
+                Side::Companions => format!(
+                    "Companion Repos ({companion_count}/{}) · ⌘ {}",
+                    crate::companion::MAX_COMPANION_REPOS,
+                    i + 1
+                ),
                 _ => format!("{} · ⌘ {}", side.title(), i + 1),
             };
             let budget_ring = (side == Side::Budget)
@@ -2845,12 +3534,12 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .rounded(px(8.))
+                    .rounded(px(colors.corner(8.)))
                     .cursor_pointer()
                     .bg(rgb(active_pill_bg))
                     .border_1()
                     .border_color(rgb(colors.border))
-                    .shadow_sm()
+                    .when(!colors.is_opencode(), |s| s.shadow_sm())
                     .child(
                         icon(side_glyph(side))
                             .size(px(15.))
@@ -2898,7 +3587,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .rounded(px(7.))
+                    .rounded(px(colors.corner(7.)))
                     .cursor_pointer()
                     .text_color(rgb(colors.muted))
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
@@ -2925,6 +3614,18 @@ impl Workspace {
                                 .size(px(5.))
                                 .rounded_full()
                                 .bg(rgb(colors.green)),
+                        )
+                    })
+                    .when(side == Side::Companions && has_companions, |s| {
+                        // At least one companion repository is linked to this project.
+                        s.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgb(colors.blue)),
                         )
                     })
                     .when_some(budget_ring, |s, ring_color| {
@@ -3011,6 +3712,7 @@ impl Workspace {
                 Side::Changes | Side::Skills => unreachable!("handled above"),
                 Side::Files => self.files_page(cx),
                 Side::Budget => self.budget_page(cx),
+                Side::Companions => self.companions_page(cx),
             };
             div()
                 .relative()
@@ -3027,24 +3729,15 @@ impl Workspace {
             crate::motion::Surface::TabSwitch,
             body,
         );
-        div()
+        col()
             .size_full()
-            .p(px(6.))
-            .pt_0()
-            .pl_0()
-            .bg(rgb(colors.chrome))
-            .child(
-                col()
-                    .size_full()
-                    .bg(rgb(colors.background))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(colors.border))
-                    .overflow_hidden()
-                    .child(strip)
-                    .when(finding, |s| s.child(self.file_find_box(colors, cx)))
-                    .child(col().flex_1().min_h_0().child(animated_body)),
-            )
+            .bg(colors.shell_bg())
+            .border_l_1()
+            .border_color(rgb(colors.border))
+            .overflow_hidden()
+            .child(strip)
+            .when(finding, |s| s.child(self.file_find_box(colors, cx)))
+            .child(col().flex_1().min_h_0().child(animated_body))
             .into_any_element()
     }
 }
@@ -3053,7 +3746,7 @@ impl Workspace {
 fn budget_tint_color(colors: Palette, pct: u32) -> u32 {
     if pct >= 85 {
         colors.red
-    } else if pct >= 65 {
+    } else if pct >= 70 {
         colors.amber
     } else {
         colors.blue
@@ -3061,7 +3754,7 @@ fn budget_tint_color(colors: Palette, pct: u32) -> u32 {
 }
 
 /// Mixes two `0xRRGGBB` colors, `t` of the way from `from` to `to`.
-fn blend(from: u32, to: u32, t: f32) -> u32 {
+pub(super) fn blend(from: u32, to: u32, t: f32) -> u32 {
     let t = t.clamp(0., 1.);
     let channel = |shift: u32| {
         let a = ((from >> shift) & 0xff) as f32;
@@ -3069,4 +3762,84 @@ fn blend(from: u32, to: u32, t: f32) -> u32 {
         ((a + (b - a) * t).round() as u32) << shift
     };
     channel(16) | channel(8) | channel(0)
+}
+
+/// Concise warning message when a single tool call exceeds 20,000 tokens or
+/// context usage reaches 70% of the window, suggesting a fresh-thread handoff.
+fn bloat_guard_warning(audit: &crate::model::ContextAudit) -> Option<String> {
+    let high_usage =
+        audit.window_size > 0 && audit.used_tokens.saturating_mul(10) >= audit.window_size.saturating_mul(7);
+    let huge_tool = audit.largest_tool_tokens >= 20_000;
+    if !high_usage && !huge_tool {
+        return None;
+    }
+    if huge_tool && high_usage {
+        let pct = (audit.used_tokens as f64 / audit.window_size as f64 * 100.0).min(100.0);
+        Some(format!(
+            "Context {pct:.0}% full · ~{} tool output — hand off",
+            compact_tokens(audit.largest_tool_tokens),
+        ))
+    } else if huge_tool {
+        Some(format!(
+            "~{} single tool output — consider a handoff",
+            compact_tokens(audit.largest_tool_tokens),
+        ))
+    } else {
+        let pct = (audit.used_tokens as f64 / audit.window_size as f64 * 100.0).min(100.0);
+        Some(format!("Context {pct:.0}% full — hand off soon"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bloat_guard_warning, budget_tint_color};
+    use crate::model::ContextAudit;
+    use crate::theme::Palette;
+
+    #[test]
+    fn budget_tint_color_matches_unified_thresholds() {
+        let colors = Palette::dark(Default::default());
+        assert_eq!(budget_tint_color(colors, 69), colors.blue);
+        assert_eq!(budget_tint_color(colors, 70), colors.amber);
+        assert_eq!(budget_tint_color(colors, 84), colors.amber);
+        assert_eq!(budget_tint_color(colors, 85), colors.red);
+    }
+
+    #[test]
+    fn bloat_guard_warning_triggers_on_large_tool_or_70_percent_usage() {
+        let normal = ContextAudit {
+            used_tokens: 100_000,
+            window_size: 200_000,
+            largest_tool_tokens: 19_999,
+            ..Default::default()
+        };
+        assert_eq!(bloat_guard_warning(&normal), None);
+
+        let tool_only = ContextAudit {
+            used_tokens: 50_000,
+            window_size: 200_000,
+            largest_tool_tokens: 24_000,
+            ..Default::default()
+        };
+        let msg = bloat_guard_warning(&tool_only).expect("huge tool triggers warning");
+        assert!(msg.contains("24.0K") && msg.contains("handoff"));
+
+        let usage_only = ContextAudit {
+            used_tokens: 140_000,
+            window_size: 200_000,
+            largest_tool_tokens: 2_000,
+            ..Default::default()
+        };
+        let msg = bloat_guard_warning(&usage_only).expect("70% usage triggers warning");
+        assert!(msg.contains("70%") && msg.contains("hand off"));
+
+        let both = ContextAudit {
+            used_tokens: 185_000,
+            window_size: 258_000,
+            largest_tool_tokens: 30_000,
+            ..Default::default()
+        };
+        let msg = bloat_guard_warning(&both).expect("both conditions trigger warning");
+        assert!(msg.contains("72%") && msg.contains("30.0K") && msg.contains("hand off"));
+    }
 }
