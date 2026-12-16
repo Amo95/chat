@@ -10,7 +10,7 @@ use agent_client_protocol::{
         schema::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
-            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, EnvVariable, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, EnvVariable, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
             PermissionOptionKind, PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOptions, SessionModeState, SessionNotification,
@@ -902,6 +902,9 @@ pub enum Event {
     /// for it, which reopens it later.
     Ready { agent: String, session: String, history: History, settings: Vec<Setting>, supports_steering: bool },
     Text(String),
+    /// A chunk of a replayed user prompt; chunks sharing `message` are one
+    /// prompt. Sent only while a `replay_history` load runs.
+    UserText { message: Option<String>, text: String },
     Thought(String),
     Tool { id: String, patch: ToolPatch },
     Plan(Vec<(Step, String)>),
@@ -974,6 +977,61 @@ pub struct LaunchOptions {
     pub mcp_proxy: bool,
     pub disabled_mcp_servers: Vec<String>,
     pub disable_spill_firewall: bool,
+    /// Load `previous` (never resume) and keep its replay as events, for a
+    /// session started elsewhere. A failed load fails the connection.
+    pub replay_history: bool,
+}
+
+/// A session the agent has on record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummary {
+    pub id: String,
+    /// Last activity, in ms since the Unix epoch.
+    pub updated_ms: Option<i64>,
+}
+
+/// The agent's sessions in `cwd` (first page only), over a short-lived
+/// connection of its own. The process is gone when this returns.
+pub async fn list_sessions(spec: AgentSpec, cwd: PathBuf) -> Result<Vec<SessionSummary>, String> {
+    let config = launch_config(&spec, shell_path().as_deref())?;
+    Client
+        .v1()
+        .name("chat")
+        .connect_with(AcpAgent::new(config), async move |connection: ConnectionTo<Agent>| {
+            let ready = connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(Implementation::new("chat", env!("CARGO_PKG_VERSION"))))
+                .block_task()
+                .await?;
+            if ready.agent_capabilities.session_capabilities.list.is_none() {
+                let message = format!("{} can't list its sessions", spec.name);
+                return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message));
+            }
+            let listed = connection.send_request(ListSessionsRequest::new().cwd(cwd)).block_task().await?;
+            Ok(listed
+                .sessions
+                .into_iter()
+                .map(|s| SessionSummary {
+                    id: s.session_id.to_string(),
+                    updated_ms: s.updated_at.as_deref().and_then(crate::handoff::parse_updated_at),
+                })
+                .collect())
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// How every connection starts the agent: the resolved command, the user's
+/// `PATH` and the `CHAT_AGENT` marker.
+fn launch_config(spec: &AgentSpec, path: Option<&str>) -> Result<AcpAgentConfig, String> {
+    // Found here rather than at spawn, so a missing command is named along with
+    // where it was looked for instead of surfacing as a bare "os error 2".
+    let (command, args) = resolve_agent_launch(spec, path)?;
+    let mut config = AcpAgentConfig::new(command).args(args);
+    if let Some(path) = path {
+        config = config.env("PATH", path);
+    }
+    // Lets the `/chat` hook tell sessions Chat runs from ones in a terminal.
+    Ok(config.env("CHAT_AGENT", "1"))
 }
 
 /// Open a connection: returns the command and event ends, and the future that
@@ -1458,18 +1516,8 @@ async fn run(
     if let Some(dir) = ztk_bin.as_deref().and_then(Path::parent) {
         path = Some(ensure_dir_in_path(path, dir));
     }
-    // Found here rather than at spawn, so a missing command is named along with
-    // where it was looked for instead of surfacing as a bare "os error 2".
-    let (command, args) = match resolve_agent_launch(&spec, path.as_deref()) {
-        Ok(launch) => launch,
-        Err(message) => {
-            return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message));
-        }
-    };
-    let mut config = AcpAgentConfig::new(command).args(args);
-    if let Some(ref path) = path {
-        config = config.env("PATH", path);
-    }
+    let mut config = launch_config(&spec, path.as_deref())
+        .map_err(|message| agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message))?;
     // Claude Code leaves its task-list tools out for newer models unless asked;
     // the adapter turns those tools into the plan shown in the Context panel.
     if spec.uses_claude_adapter() && std::env::var_os("CLAUDE_CODE_ENABLE_TODO_TOOLS").is_none() {
@@ -1538,8 +1586,10 @@ async fn run(
     let asking = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(0));
     // Loading a session replays it as updates; the transcript is already on
-    // screen, so those are dropped until the load answers.
+    // screen, so those are dropped until the load answers. With `replay_history`
+    // there is no transcript yet, so the replay is kept instead.
     let replaying = Arc::new(AtomicBool::new(false));
+    let keep_replay = options.replay_history;
     let plan_mode = Arc::new(AtomicBool::new(false));
     Client
         .v1()
@@ -1548,10 +1598,11 @@ async fn run(
             {
                 let (events, replaying) = (events.clone(), replaying.clone());
                 async move |notification: SessionNotification, _cx| {
-                    if replaying.load(Ordering::SeqCst) {
+                    let replay = replaying.load(Ordering::SeqCst);
+                    if replay && !keep_replay {
                         return Ok(());
                     }
-                    if let Some(event) = translate(notification.update) {
+                    if let Some(event) = translate(notification.update, replay) {
                         let _ = events.unbounded_send(event);
                     }
                     Ok(())
@@ -1561,8 +1612,13 @@ async fn run(
         )
         .on_receive_request(
             {
-                let (events, waiting, next_id) = (events.clone(), waiting.clone(), next_id.clone());
+                let (events, waiting, next_id, replaying) = (events.clone(), waiting.clone(), next_id.clone(), replaying.clone());
                 async move |request: RequestPermissionRequest, responder, _cx| {
+                    // A kept replay's requests are history; nobody is there to answer.
+                    if keep_replay && replaying.load(Ordering::SeqCst) {
+                        let _ = responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                        return Ok(());
+                    }
                     let id = next_id.fetch_add(1, Ordering::SeqCst) + 1;
                     waiting.lock().unwrap().insert(id, responder);
                     let _ = events.unbounded_send(Event::Permission {
@@ -1592,8 +1648,12 @@ async fn run(
         )
         .on_receive_request(
             {
-                let (events, asking, next_id) = (events.clone(), asking.clone(), next_id.clone());
+                let (events, asking, next_id, replaying) = (events.clone(), asking.clone(), next_id.clone(), replaying.clone());
                 async move |request: CreateElicitationRequest, responder, _cx| {
+                    if keep_replay && replaying.load(Ordering::SeqCst) {
+                        let _ = responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                        return Ok(());
+                    }
                     let Some(questions) = questions(request.mode) else {
                         // Only forms are advertised; anything else can't be shown.
                         let _ = responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
@@ -1625,6 +1685,18 @@ async fn run(
             // Reopen the earlier session where the agent can: resume reattaches
             // quietly, load replays it.
             let reopened = match previous.clone() {
+                // An imported session must arrive with its history, or not at all.
+                Some(id) if keep_replay => {
+                    if !capabilities.load_session {
+                        let message = format!("{} can't load an earlier session", spec.name);
+                        return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message));
+                    }
+                    replaying.store(true, Ordering::SeqCst);
+                    let loaded = connection.send_request(LoadSessionRequest::new(id.clone(), cwd.clone()).additional_directories(extra.clone()).mcp_servers(servers.clone()).meta(meta.clone())).block_task().await;
+                    replaying.store(false, Ordering::SeqCst);
+                    let loaded = loaded?;
+                    Some((id, loaded.config_options, loaded.modes))
+                }
                 Some(id) if capabilities.session_capabilities.resume.is_some() => connection
                     .send_request(ResumeSessionRequest::new(id.clone(), cwd.clone()).additional_directories(extra.clone()).mcp_servers(servers.clone()).meta(meta.clone()))
                     .block_task()
@@ -2277,9 +2349,18 @@ fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
     }
 }
 
-fn translate(update: SessionUpdate) -> Option<Event> {
+/// One update as an event. `replay` is set while a kept replay runs, the only
+/// time the user's own prompts come back; a subagent's prompt is left out.
+fn translate(update: SessionUpdate, replay: bool) -> Option<Event> {
     Some(match update {
         SessionUpdate::AgentMessageChunk(chunk) => Event::Text(text(chunk.content)?),
+        SessionUpdate::UserMessageChunk(chunk) if replay => {
+            let subagent = chunk.meta.as_ref().and_then(|m| m.get("claudeCode")).and_then(|c| c.get("parentToolUseId"));
+            if subagent.is_some_and(|id| !id.is_null()) {
+                return None;
+            }
+            Event::UserText { message: chunk.message_id.map(|id| id.to_string()), text: text(chunk.content)? }
+        }
         SessionUpdate::AgentThoughtChunk(chunk) => Event::Thought(text(chunk.content)?),
         SessionUpdate::ToolCall(call) => {
             let update = ToolCallUpdate::from(call);
@@ -2407,7 +2488,7 @@ mod tests {
             "_meta": { "_claude/rateLimit": { "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.1 } }
         }))
         .unwrap();
-        assert!(matches!(translate(update), Some(Event::RateLimit(limits)) if limits[0].status == LimitStatus::Allowed));
+        assert!(matches!(translate(update, false), Some(Event::RateLimit(limits)) if limits[0].status == LimitStatus::Allowed));
     }
 
     #[test]
@@ -2813,6 +2894,66 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// The mock agent, or `None` when `python3` is missing.
+    fn mock_spec() -> Option<AgentSpec> {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+        std::process::Command::new("python3").arg("--version").output().ok()?;
+        Some(AgentSpec::new("Mock", "python3", &[script]))
+    }
+
+    const RICH_SESSION: &str = "00000000-0000-4000-8000-000000000007";
+
+    /// Importing a session keeps its replay as turns, minus subagent prompts,
+    /// and settles its stale permission request without asking.
+    #[test]
+    fn replay_keeps_history_as_turns() {
+        let Some(spec) = mock_spec() else { return };
+        let options = LaunchOptions { replay_history: true, ..Default::default() };
+        let (_commands, mut events, run) =
+            connect(spec, std::env::temp_dir(), Vec::new(), Some(RICH_SESSION.into()), Vec::new(), None, options);
+        std::thread::spawn(move || block_on(run));
+        let mut seen = Vec::new();
+        let (session, history) = loop {
+            match block_on(events.next()).expect("connection closed early") {
+                Event::Ready { session, history, .. } => break (session, history),
+                Event::Commands(_) | Event::Settings(_) => {}
+                Event::Closed(why) => panic!("closed: {why:?}"),
+                event => seen.push(event),
+            }
+        };
+        assert_eq!((session.as_str(), history), (RICH_SESSION, History::Kept));
+        assert!(!seen.iter().any(|e| matches!(e, Event::Permission { .. })), "{seen:?}");
+        assert!(!seen.iter().any(|e| matches!(e, Event::UserText { text, .. } if text.contains("subagent"))), "{seen:?}");
+        let user = |m: &str, t: &str| Event::UserText { message: Some(m.into()), text: t.into() };
+        let wanted: [&dyn Fn(&Event) -> bool; 7] = [
+            &|e| *e == user("u1", "first question"),
+            &|e| matches!(e, Event::Text(t) if t.contains("first answer")),
+            &|e| matches!(e, Event::Tool { id, .. } if id == "t1"),
+            &|e| matches!(e, Event::Usage { cost: Some((amount, currency)), .. } if *amount == 5.0 && currency == "USD"),
+            &|e| *e == user("u2", "second "),
+            &|e| *e == user("u2", "question"),
+            &|e| matches!(e, Event::Text(t) if t.contains("second answer")),
+        ];
+        assert_eq!(seen.len(), wanted.len(), "{seen:?}");
+        for (i, (event, want)) in seen.iter().zip(wanted).enumerate() {
+            assert!(want(event), "step {i} is {event:?}");
+        }
+    }
+
+    #[test]
+    fn lists_sessions_for_a_folder() {
+        let Some(spec) = mock_spec() else { return };
+        let got = block_on(list_sessions(spec, std::env::temp_dir())).unwrap();
+        let broken = "00000000-0000-4000-8000-000000000009";
+        assert_eq!(
+            got,
+            vec![
+                SessionSummary { id: RICH_SESSION.into(), updated_ms: Some(1_577_836_800_000) },
+                SessionSummary { id: broken.into(), updated_ms: Some(1_577_836_800_000) },
+            ]
+        );
     }
 
     #[test]

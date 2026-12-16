@@ -13,6 +13,7 @@ Chat is a native macOS desktop IDE built with Rust (edition 2024, MSRV 1.88) and
 | Git & commit graph | `src/git.rs`, `src/git/`, `src/git_watch.rs`, `src/graph.rs` | NUL-delimited git CLI wrappers, `.gitignore`-filtered watcher, and Gitflow lane layout |
 | LSP client | `src/lsp/` | Read-only language server integration for symbol hover, go-to-definition, and references |
 | Worktree & prototype MCP | `src/worktree_tool.rs`, `src/canvas.rs` | Stdio MCP server (`--worktree-tool`) communicating with `Workspace` over a Unix socket |
+| Claude Code `/chat` hook | `src/claude_hook.rs` | `--claude-hook` runs on every Claude Code prompt; on `/chat` it opens a handoff link and blocks the prompt |
 | Codebase index & context | `src/codebase_index.rs`, `src/context_pack.rs` | Local repository indexing and cached context-pack generation |
 | P-Stack & integrations | `src/pstack.rs`, `src/revisit.rs`, `src/ztk.rs` | P-Stack workflow phases, Revisit UI MCP wiring, and `ztk` telemetry/compression hooks |
 | Theming & ambient effects | `src/theme.rs`, `src/settings.rs`, `src/workspace/snow.rs`, `src/workspace/stars.rs` | Light/dark palette presets, linear surface gradients, and hitless GPUI canvas overlays |

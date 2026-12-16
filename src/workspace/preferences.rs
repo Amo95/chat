@@ -14,9 +14,10 @@ use crate::{
     theme::SYSTEM_UI,
 };
 use gpui_component::{
-    Disableable, IconName, Sizable,
+    Disableable, IconName, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     kbd::Kbd,
+    notification::Notification,
     radio::Radio,
     switch::Switch,
     tooltip::Tooltip,
@@ -1223,6 +1224,74 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The `/chat in Claude Code` row; only when a Claude Code agent is configured.
+    fn claude_hook_row(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        super::handoff::first_claude_agent(&self.settings.agents)?;
+        let exe = std::env::current_exe().ok();
+        let in_app = exe.as_ref().is_some_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
+        let home = std::env::var("HOME").map(std::path::PathBuf::from).ok();
+        let hook = |status: &crate::claude_hook::HookStatus| {
+            Button::new("pref-claude-hook").small().label(match status {
+                crate::claude_hook::HookStatus::Installed => "Remove",
+                crate::claude_hook::HookStatus::OutOfDate => "Update",
+                _ => "Add",
+            })
+        };
+        let note = |text: &'static str| div().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child(text);
+        let action = match (&home, &exe) {
+            _ if !in_app => note("Install Chat.app to use /chat.").into_any_element(),
+            (Some(home), Some(exe)) => match crate::claude_hook::status(home, exe) {
+                crate::claude_hook::HookStatus::Conflict => {
+                    note("A chat.md command that Chat didn't write is in ~/.claude/commands.").into_any_element()
+                }
+                status => {
+                    let (home, exe) = (home.clone(), exe.clone());
+                    hook(&status)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let result = if status == crate::claude_hook::HookStatus::Installed {
+                                crate::claude_hook::remove(&home)
+                            } else {
+                                crate::claude_hook::install(&home, &exe)
+                            };
+                            if let Err(message) = result {
+                                window.push_notification(Notification::error(message), cx);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+            },
+            _ => div().into_any_element(),
+        };
+        Some(
+            row()
+                .w(px(PAGE))
+                .mt_3()
+                .gap_3()
+                .items_center()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(14.)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text))
+                                .child("/chat in Claude Code"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(12.5)))
+                                .text_color(rgb(colors.muted))
+                                .child("Type /chat in Claude Code to move that session here."),
+                        ),
+                )
+                .child(action),
+        )
+    }
+
     fn ztk_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
         let installed = self.ztk_status.installed();
         let enabled = self.settings.ztk_compression && installed;
@@ -2137,6 +2206,7 @@ impl Workspace {
                             .text_color(rgb(colors.quiet)),
                     ),
             )
+            .when_some(self.claude_hook_row(colors, cx), |s, row| s.child(row))
             .child(card_section_header(colors, "Git, PRs & flows"))
             .child(self.git_pr_section(colors, cx))
             .child(card_section_header(colors, "Computer permissions"))

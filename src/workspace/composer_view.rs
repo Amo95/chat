@@ -1617,8 +1617,23 @@ impl Workspace {
         let composer = self.with_mention_menu(composer, colors, window, cx);
         let shelf = self.composer_context_shelf(colors, thread, cx);
         let queue = self.queue_tray(colors, thread, shelf.is_none(), cx);
+        let import_hint = thread.import_hint.then(|| {
+            row()
+                .w_full()
+                .max_w(px(COLUMN))
+                .mx_auto()
+                .px(px(14.))
+                .pb(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .text_color(rgb(colors.quiet))
+                .child(icon(IconName::Info).size(px(12.)))
+                .child("If this session is still open in Claude Code, exit it there first.")
+        });
         let shell = col()
             .w_full()
+            .children(import_hint)
             .children(shelf)
             .children(queue)
             .child(self.composer_motion.wrap(composer));

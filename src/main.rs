@@ -1,6 +1,7 @@
 mod accessibility;
 mod agent;
 mod canvas;
+mod claude_hook;
 mod codebase_index;
 mod companion;
 mod context_gc;
@@ -10,6 +11,7 @@ mod editors;
 mod icons;
 mod git;
 mod graph;
+mod handoff;
 mod git_watch;
 mod lsp;
 mod mcp_proxy;
@@ -159,82 +161,86 @@ fn main() {
         mcp_proxy::serve(&args[1..]);
         return;
     }
-    Application::new()
-        .with_assets(icons::Assets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            theme::init(cx);
-            workspace::init_terminal_keys(cx);
-            cx.bind_keys(key_bindings());
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_app_quit(|_| async { worktree_tool::cleanup() })
-                .detach();
-            cx.set_menus(vec![
-                Menu {
-                    name: "Chat".into(),
-                    items: vec![
-                        MenuItem::action("Settings…", OpenPreferences),
-                        MenuItem::separator(),
-                        MenuItem::action("Quit Chat", Quit),
-                    ],
-                },
-                Menu {
-                    name: "File".into(),
-                    items: vec![
-                        MenuItem::action("New Thread", NewThread),
-                        MenuItem::action("Quick Composer…", OpenQuickComposer),
-                        MenuItem::action("Add Project…", AddProject),
-                        MenuItem::action("Open Terminal", OpenTerminal),
-                        MenuItem::separator(),
-                        MenuItem::action("Close Tab", CloseTab),
-                    ],
-                },
-                Menu {
-                    name: "View".into(),
-                    items: vec![
-                        MenuItem::action("Launcher…", OpenLauncher),
-                        MenuItem::separator(),
-                        MenuItem::action("Context", ShowContext),
-                        MenuItem::action("Changes", ShowChanges),
-                        MenuItem::action("Files", ShowFiles),
-                        MenuItem::action("Token Budget", ShowBudget),
-                        MenuItem::action("Skills", ShowSkills),
-                        MenuItem::action("Companion Repos", ShowCompanions),
-                        MenuItem::separator(),
-                        MenuItem::action("Toggle Threads", ToggleThreads),
-                        MenuItem::action("Toggle Side Panel", ToggleSide),
-                        MenuItem::separator(),
-                        MenuItem::action("Switch Build / Plan Mode", ToggleWorkMode),
-                        MenuItem::action("Toggle Monospace-First UI", ToggleMonospaceUi),
-                        MenuItem::separator(),
-                        MenuItem::action("Next Tab", NextTab),
-                        MenuItem::action("Previous Tab", PreviousTab),
-                    ],
-                },
-            ]);
-            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitleBar::title_bar_options()),
-                    window_min_size: Some(size(px(980.), px(600.))),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    window.set_window_title("Chat");
-                    theme::sync(window, cx);
-                    window.observe_window_appearance(theme::sync).detach();
-                    let view = cx.new(|cx| Workspace::new(window, cx));
-                    cx.new(|cx| Root::new(view, window, cx))
-                },
-            )
-            .expect("Could not open Chat window");
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
+    if args.first().map(String::as_str) == Some(claude_hook::FLAG) {
+        claude_hook::run();
+        return;
+    }
+    let app = Application::new().with_assets(icons::Assets);
+    app.on_open_urls(handoff::enqueue);
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        theme::init(cx);
+        workspace::init_terminal_keys(cx);
+        cx.bind_keys(key_bindings());
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_app_quit(|_| async { worktree_tool::cleanup() })
             .detach();
-            cx.activate(true);
-        });
+        cx.set_menus(vec![
+            Menu {
+                name: "Chat".into(),
+                items: vec![
+                    MenuItem::action("Settings…", OpenPreferences),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Chat", Quit),
+                ],
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![
+                    MenuItem::action("New Thread", NewThread),
+                    MenuItem::action("Quick Composer…", OpenQuickComposer),
+                    MenuItem::action("Add Project…", AddProject),
+                    MenuItem::action("Open Terminal", OpenTerminal),
+                    MenuItem::separator(),
+                    MenuItem::action("Close Tab", CloseTab),
+                ],
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Launcher…", OpenLauncher),
+                    MenuItem::separator(),
+                    MenuItem::action("Context", ShowContext),
+                    MenuItem::action("Changes", ShowChanges),
+                    MenuItem::action("Files", ShowFiles),
+                    MenuItem::action("Token Budget", ShowBudget),
+                    MenuItem::action("Skills", ShowSkills),
+                    MenuItem::action("Companion Repos", ShowCompanions),
+                    MenuItem::separator(),
+                    MenuItem::action("Toggle Threads", ToggleThreads),
+                    MenuItem::action("Toggle Side Panel", ToggleSide),
+                    MenuItem::separator(),
+                    MenuItem::action("Switch Build / Plan Mode", ToggleWorkMode),
+                    MenuItem::action("Toggle Monospace-First UI", ToggleMonospaceUi),
+                    MenuItem::separator(),
+                    MenuItem::action("Next Tab", NextTab),
+                    MenuItem::action("Previous Tab", PreviousTab),
+                ],
+            },
+        ]);
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitleBar::title_bar_options()),
+                window_min_size: Some(size(px(980.), px(600.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("Chat");
+                theme::sync(window, cx);
+                window.observe_window_appearance(theme::sync).detach();
+                let view = cx.new(|cx| Workspace::new(window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .expect("Could not open Chat window");
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
 }

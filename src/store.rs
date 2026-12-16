@@ -180,6 +180,7 @@ impl Store {
                 thread.created_at = row.created_at;
                 thread.active_at = row.active_at;
                 thread.pinned_at = row.pinned_at;
+                thread.cwd = row.cwd.map(PathBuf::from);
                 thread.disabled_skills = row.disabled_skills;
                 thread.work_mode = row.work_mode;
                 thread.turn_checkpoints = row.turn_checkpoints;
@@ -198,7 +199,7 @@ impl Store {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
                     turn_began, created_at, active_at, disabled_skills, pinned_at, saved_at,
-                    work_mode, turn_checkpoints, turn_diffs, pending_fork_context
+                    work_mode, turn_checkpoints, turn_diffs, pending_fork_context, cwd
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
@@ -230,6 +231,7 @@ impl Store {
                 turn_checkpoints: parse(json(18)?).unwrap_or_default(),
                 turn_diffs: parse(json(19)?).unwrap_or_default(),
                 pending_fork_context: r.get(20)?,
+                cwd: r.get(21)?,
             })
         })?;
         rows.collect()
@@ -383,6 +385,7 @@ impl Store {
                             created_at: t.created_at,
                             active_at: t.active_at,
                             pinned_at: t.pinned_at,
+                            cwd: t.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
                             disabled_skills: json(&t.disabled_skills),
                             work_mode: match t.work_mode {
                                 WorkMode::Build => "build",
@@ -634,6 +637,7 @@ struct ThreadRow {
     created_at: Option<i64>,
     active_at: Option<i64>,
     pinned_at: Option<i64>,
+    cwd: Option<String>,
     disabled_skills: Vec<PathBuf>,
     saved_at: i64,
     work_mode: WorkMode,
@@ -682,6 +686,7 @@ struct ThreadPlan {
     created_at: Option<i64>,
     active_at: Option<i64>,
     pinned_at: Option<i64>,
+    cwd: Option<String>,
     disabled_skills: String,
     work_mode: &'static str,
     turn_checkpoints: String,
@@ -730,6 +735,7 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
             write_thread(&tx, project_id, t, plan.saved_at)?;
             write_thread_skill_snapshot(&tx, t)?;
             write_thread_pinned(&tx, t)?;
+            write_thread_cwd(&tx, t)?;
             write_thread_opencode_state(&tx, t)?;
             if let Some(kept_turns) = &t.trim_turns {
                 trim_thread_turns(&tx, t.id, kept_turns)?;
@@ -999,6 +1005,12 @@ fn write_thread_pinned(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::
     Ok(())
 }
 
+/// The thread's own folder was added after the original schema too.
+fn write_thread_cwd(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
+    tx.execute("UPDATE threads SET cwd = ?1 WHERE id = ?2", params![t.cwd, t.id])?;
+    Ok(())
+}
+
 /// Work mode and per-turn revert/diff metadata added after the original schema.
 /// Kept separate from `write_thread` so legacy JSON migration remains safe.
 fn write_thread_opencode_state(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
@@ -1161,6 +1173,7 @@ fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::Result<Vec<P
                 created_at: s.created_at,
                 active_at: s.active_at,
                 pinned_at: None,
+                cwd: None,
                 disabled_skills: "[]".into(),
                 work_mode: "build",
                 turn_checkpoints: "[]".into(),
@@ -1211,6 +1224,29 @@ mod tests {
         write_mission(&store.writer(), &open).unwrap();
         let again = Store::open_in(&dir).unwrap();
         assert_eq!(again.load_missions(), vec![open, done]);
+    }
+
+    #[test]
+    fn thread_cwd_round_trips() {
+        let dir = temp("thread-cwd");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+        for (id, cwd) in [(1, Some(PathBuf::from("/r/app"))), (2, None)] {
+            let mut t = Thread::new(id, 0);
+            t.cwd = cwd;
+            t.blocks.push(Block::User(Message::now("hi")));
+            project.threads.push(t);
+        }
+        let mut projects = [project];
+        save(&mut store, &mut projects, &agents);
+        let store = Store::open_in(&dir).unwrap();
+        let mut next = 0;
+        let threads = store.load(&projects[0], &agents, 0, &mut next);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].cwd, Some(PathBuf::from("/r/app")));
+        assert_eq!(threads[1].cwd, None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

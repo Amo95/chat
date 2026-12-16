@@ -279,6 +279,39 @@ def finish_measurement(rid, session, disabled):
                                                           "model_usage": [{"model": "mock-large", "token_count": count}]}}}})
 
 
+# Loading this session replays a whole conversation, the way the Claude adapter
+# does: prompts with message ids, a subagent's brief, usage and a stale permission request.
+RICH_SESSION = "00000000-0000-4000-8000-000000000007"
+# Listed, but loading it fails, to see how a failed import ends.
+BROKEN_SESSION = "00000000-0000-4000-8000-000000000009"
+
+
+def replay_rich(session):
+    def chunk(kind, text, message=None, meta=None):
+        body = {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
+        if message:
+            body["messageId"] = message
+        if meta:
+            body["_meta"] = meta
+        update(session, body)
+
+    chunk("user_message_chunk", "first question", "u1")
+    chunk("agent_message_chunk", "first answer")
+    update(session, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read file", "kind": "read", "status": "completed"})
+    chunk("user_message_chunk", "subagent brief", "s1", {"claudeCode": {"parentToolUseId": "t1"}})
+    update(session, {"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": {"amount": 5, "currency": "USD"}})
+    # Sent and not waited for: the client must answer it without asking the user.
+    with lock:
+        next_id[0] += 1
+        rid = next_id[0]
+    send({"id": rid, "method": "session/request_permission", "params": {"sessionId": session,
+          "toolCall": {"toolCallId": "t1", "title": "Read file"},
+          "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}]}})
+    chunk("user_message_chunk", "second ", "u2")
+    chunk("user_message_chunk", "question", "u2")
+    chunk("agent_message_chunk", "second answer")
+
+
 def main():
     cwds = {}
     for line in sys.stdin:
@@ -294,7 +327,8 @@ def main():
                 done.set()
         elif method == "initialize":
             client["forms"] = "form" in ((params.get("clientCapabilities") or {}).get("elicitation") or {})
-            send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "authMethods": [],
+            send({"id": rid, "result": {"protocolVersion": 1, "authMethods": [],
+                                        "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}}},
                                         "_meta": {"steering": {"supported": "--no-steering" not in sys.argv}},
                                         "agentInfo": {"name": "mock", "title": "Mock Agent", "version": "0.1.0"}}})
         elif method == "session/new":
@@ -308,11 +342,22 @@ def main():
             ]})
         elif method == "session/load":
             session = params["sessionId"]
+            if session == BROKEN_SESSION:
+                send({"id": rid, "error": {"code": -32002, "message": "Session not found"}})
+                continue
             cwds[session] = params.get("cwd", ".")
-            # A real agent replays the conversation; the client should drop it.
-            update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
-            update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
+            if session == RICH_SESSION:
+                replay_rich(session)
+            else:
+                # A real agent replays the conversation; the client should drop it.
+                update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
             send({"id": rid, "result": {"configOptions": options()}})
+        elif method == "session/list":
+            send({"id": rid, "result": {"sessions": [
+                {"sessionId": RICH_SESSION, "cwd": params.get("cwd"), "updatedAt": "2020-01-01T00:00:00.000Z"},
+                {"sessionId": BROKEN_SESSION, "cwd": params.get("cwd"), "updatedAt": "2020-01-01T00:00:00.000Z"},
+            ]}})
         elif method == "session/prompt":
             session = params["sessionId"]
             prompt = "".join(b.get("text", "") for b in params.get("prompt", []))

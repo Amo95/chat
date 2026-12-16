@@ -43,6 +43,10 @@ $icon_key
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLName</key><string>uk.co.degreat.chat</string>
+<key>CFBundleURLSchemes</key><array><string>uk.co.degreat.chat</string></array>
+</dict></array>
 <key>NSAppleEventsUsageDescription</key><string>Chat uses Automation and Accessibility to run workflows and assist across apps on your Mac.</string>
 </dict></plist>
 PLIST

@@ -23,6 +23,7 @@ mod queue_tray;
 mod borrowed_launcher;
 mod composer_drafts;
 mod composer_keyboard;
+mod handoff;
 mod opencode;
 mod prototypes;
 mod remote_companion;

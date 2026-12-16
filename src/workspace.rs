@@ -13,6 +13,7 @@ mod dev_servers;
 mod effort;
 mod file_kind;
 mod find;
+mod handoff;
 mod launcher;
 mod live_activity;
 mod chrome;
@@ -1274,6 +1275,7 @@ impl Workspace {
         workspace.start_git_watch(window, cx);
         workspace.start_prototype_pin_listener(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
+        workspace.start_handoff_listener(window, cx);
         workspace.remote_init(cx);
         workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
@@ -1884,6 +1886,7 @@ impl Workspace {
     ) -> usize {
         let reusable = self.projects[project].threads.iter().position(|thread| {
             thread.is_blank()
+                && !thread.importing
                 && thread.agent == agent
                 && thread.disabled_skills == disabled_skills
                 && self.pending_draft_owner != Some(thread.id)
@@ -2967,12 +2970,18 @@ impl Workspace {
                 .is_mcp_enabled_for(project_path, crate::revisit::SERVER_NAME);
         let allow_git_push_pr = self.settings.allow_git_push_pr_for_project(project_path);
         let t = &mut self.projects[project].threads[thread];
-        let cwd = t.worktrees.get(&base_cwd).cloned().unwrap_or(base_cwd);
+        // An imported thread runs in the folder Claude Code used.
+        let cwd = t.cwd.clone().unwrap_or_else(|| t.worktrees.get(&base_cwd).cloned().unwrap_or(base_cwd));
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
         };
         let id = t.id;
         let active_roots = resolve_active_roots(roots, Some(&t.worktrees));
+        // An import replays the whole session, so each attempt starts from nothing.
+        if t.importing {
+            t.reset_for_import();
+            self.turn_checkpoints.retain(|(tid, _), _| *tid != id);
+        }
         self.session_generation = self.session_generation.wrapping_add(1);
         let generation = self.session_generation;
         // Capture the latest choices before clearing the controls for reconnect.
@@ -2995,6 +3004,7 @@ impl Workspace {
                 mcp_proxy: self.settings.mcp_proxy,
                 disabled_mcp_servers,
                 disable_spill_firewall: !self.settings.spill_firewall,
+                replay_history: t.importing,
                 ..Default::default()
             },
         );
@@ -7616,6 +7626,7 @@ impl Render for Workspace {
             .when(rebuilding, |root| {
                 root.child(deferred(self.rebuild_overlay(cx)).with_priority(10))
             })
+            .children(gpui_component::Root::render_notification_layer(window, cx))
     }
 }
 

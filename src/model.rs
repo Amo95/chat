@@ -493,6 +493,14 @@ pub struct Thread {
     pub active_at: Option<i64>,
     /// When the thread was pinned to the sidebar's Pinned section, in ms since the epoch.
     pub pinned_at: Option<i64>,
+    /// The folder the agent runs in, when it differs from the project path. Saved.
+    pub cwd: Option<PathBuf>,
+    /// An import is replaying history, until the agent is ready. Not saved.
+    pub importing: bool,
+    /// Show the import reminder until the next prompt. Not saved.
+    pub import_hint: bool,
+    /// The agent's id of the replayed prompt being built, to join its parts.
+    replay_message: Option<String>,
     /// Its row in the database, once saved.
     pub stored: Option<i64>,
     /// Saved, but its blocks not read back yet: they're read when it's opened.
@@ -596,6 +604,9 @@ pub struct Change {
     pub dels: usize,
 }
 
+/// A thread's title until something names it.
+const NEW_THREAD_TITLE: &str = "New thread";
+
 impl Thread {
     pub fn new(id: usize, agent: usize) -> Self {
         Self::with_disabled_skills(id, agent, Vec::new())
@@ -610,7 +621,7 @@ impl Thread {
         disabled_skills.dedup();
         Self {
             id,
-            title: "New thread".into(),
+            title: NEW_THREAD_TITLE.into(),
             state: ThreadState::Idle,
             unread: false,
             blocks: Vec::new(),
@@ -636,6 +647,10 @@ impl Thread {
             created_at: None,
             active_at: None,
             pinned_at: None,
+            cwd: None,
+            importing: false,
+            import_hint: false,
+            replay_message: None,
             stored: None,
             unloaded: false,
             saved: Vec::new(),
@@ -689,6 +704,10 @@ impl Thread {
     pub fn is_blank(&self) -> bool {
         !self.unloaded && self.blocks.is_empty()
     }
+    /// Blocks only Chat has (handoff markers, shell runs): an agent can't replay them.
+    pub fn has_chat_only_blocks(&self) -> bool {
+        self.blocks.iter().any(|b| matches!(b, Block::Handoff { .. } | Block::Shell(_)))
+    }
     pub fn notice(&mut self, text: impl Into<String>) {
         self.invalidate_context_audit();
         self.blocks.push(Block::Notice(text.into()));
@@ -699,6 +718,7 @@ impl Thread {
         } else if let Some(fork_ctx) = self.pending_fork_context.take() {
             prompt = format!("{fork_ctx}\n\n{prompt}");
         }
+        self.import_hint = false;
         self.turn_start = self.blocks.len();
         self.blocks.push(Block::User(Message::now(shown)));
         let now = now_ms();
@@ -1294,6 +1314,16 @@ impl Thread {
         self.turn_history.push(record.clone());
         self.finished.push(record);
     }
+    /// Drop the transcript, and what indexes into it, so an import replays it from scratch.
+    pub fn reset_for_import(&mut self) {
+        self.blocks.clear();
+        self.turn_start = 0;
+        self.replay_message = None;
+        self.turn_checkpoints.clear();
+        self.turn_diffs.clear();
+        self.invalidate_transcript();
+    }
+
     /// A turn that ends leaves no tool call running.
     fn settle_tools(&mut self) {
         for block in &mut self.blocks {
@@ -1323,6 +1353,22 @@ impl Thread {
         }
         match event {
             Event::Ready { settings, session, history, supports_steering, .. } => {
+                if self.importing {
+                    self.importing = false;
+                    self.replay_message = None;
+                    // The replay may leave calls with no final status.
+                    self.settle_tools();
+                    self.mark_active(now_ms());
+                    // No title from the agent: name it after its first prompt.
+                    if self.title == NEW_THREAD_TITLE
+                        && let Some(title) = self.blocks.iter().find_map(|b| match b {
+                            Block::User(m) => sanitize_agent_title(&m.text),
+                            _ => None,
+                        })
+                    {
+                        self.title = title.into();
+                    }
+                }
                 self.ready = true;
                 self.supports_steering = supports_steering;
                 self.defaults = settings.iter().map(|s| (s.id.clone(), s.current.clone())).collect();
@@ -1349,6 +1395,18 @@ impl Thread {
                 Some(Block::Text(existing)) => existing.push_str(&text),
                 _ => self.blocks.push(Block::Text(text)),
             },
+            // Only an imported session replays prompts, and only before `Ready`.
+            Event::UserText { message, text } if self.importing => match self.blocks.last_mut() {
+                Some(Block::User(last)) if message.is_some() && message == self.replay_message => {
+                    last.text = format!("{}{text}", last.text).into();
+                }
+                _ => {
+                    self.turn_start = self.blocks.len();
+                    self.blocks.push(Block::User(Message { text: text.into(), at: None }));
+                    self.replay_message = message;
+                }
+            },
+            Event::UserText { .. } => {}
             Event::Thought(text) => match self.blocks.last_mut() {
                 Some(Block::Thought(existing)) => existing.push_str(&text),
                 _ => self.blocks.push(Block::Thought(text)),
@@ -1402,7 +1460,12 @@ impl Thread {
             Event::Settings(settings) => self.settings = settings,
             Event::Usage { used, size, cost } => {
                 self.usage = Some((used, size));
-                if let Some((amount, _)) = &cost {
+                if self.importing {
+                    // Replayed spend is the past total: the baseline, not this turn's.
+                    if cost.is_some() {
+                        self.cost = cost;
+                    }
+                } else if let Some((amount, _)) = &cost {
                     // The agent reports what the session has cost in all. A
                     // reopened session may count again from nothing.
                     let before = self.cost.as_ref().map_or(0., |c| c.0);
@@ -1485,6 +1548,15 @@ impl Thread {
             }
             Event::Closed(reason) => {
                 let interrupted = self.is_active() || !self.ready;
+                // A failed load: a reconnect must not replay onto what's here, and a
+                // thread left blank must not hold the session, so `/chat` starts over.
+                if self.importing {
+                    self.importing = false;
+                    self.replay_message = None;
+                    if self.blocks.is_empty() {
+                        self.session_id = None;
+                    }
+                }
                 self.session = None;
                 self.ready = false;
                 self.supports_steering = false;
@@ -4248,6 +4320,150 @@ mod tests {
             _listener: Task::ready(()),
         });
         receiver
+    }
+
+    fn ut(m: &str, s: &str) -> Event {
+        Event::UserText { message: Some(m.into()), text: s.into() }
+    }
+
+    #[test]
+    fn replayed_prompts_become_turns() {
+        let mut t = Thread::new(1, 0);
+        t.importing = true;
+        for e in [
+            ut("u1", "first question"),
+            Event::Text("first answer".into()),
+            ut("u2", "second "),
+            ut("u2", "question"),
+            Event::Text("second answer".into()),
+        ] {
+            t.apply(e);
+        }
+        let users: Vec<_> = t
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::User(m) => Some(m.text.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["first question", "second question"]);
+        assert!(!t.blocks.iter().any(|b| matches!(b, Block::TurnEnded { .. })));
+        assert!(matches!(t.blocks.last(), Some(Block::Text(s)) if s == "second answer"));
+    }
+
+    #[test]
+    fn replayed_usage_sets_baseline_without_turn_cost() {
+        let mut t = Thread::new(1, 0);
+        t.importing = true;
+        t.apply(Event::Usage { used: 10, size: 100, cost: Some((5.0, "USD".into())) });
+        assert_eq!(t.turn_cost, 0.0);
+        assert_eq!(t.cost, Some((5.0, "USD".into())));
+    }
+
+    #[test]
+    fn user_text_outside_import_is_ignored() {
+        let mut t = Thread::new(1, 0);
+        t.apply(ut("u1", "stray"));
+        assert!(t.blocks.is_empty());
+    }
+
+    #[test]
+    fn import_ready_marks_activity() {
+        let mut t = Thread::new(1, 0);
+        t.importing = true;
+        assert!(t.last_active().is_none());
+        t.apply(Event::Ready {
+            agent: "Claude Code".into(),
+            settings: Vec::new(),
+            session: "s".into(),
+            history: History::Kept,
+            supports_steering: false,
+        });
+        assert!(!t.importing);
+        assert!(t.last_active().is_some());
+    }
+
+    #[test]
+    fn failed_import_ends_importing_and_frees_the_session() {
+        let mut t = Thread::new(1, 0);
+        t.session_id = Some("s".into());
+        t.importing = true;
+        t.apply(Event::Closed(Some(Failure::Other("Session not found".into()))));
+        assert!(!t.importing);
+        assert_eq!(t.replay_message, None);
+        assert_eq!(t.session_id, None, "a blank thread doesn't hold the session");
+        assert!(t.state == ThreadState::Failed);
+        assert!(t.problem.as_deref().is_some_and(|p| p.contains("Session not found")));
+    }
+
+    #[test]
+    fn import_cut_off_midway_keeps_the_session() {
+        let mut t = Thread::new(1, 0);
+        t.session_id = Some("s".into());
+        t.importing = true;
+        t.apply(ut("u1", "first question"));
+        t.apply(Event::Closed(None));
+        assert!(!t.importing);
+        assert_eq!(t.replay_message, None);
+        assert_eq!(t.session_id.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn import_ready_settles_replayed_tools() {
+        let mut t = Thread::new(1, 0);
+        t.importing = true;
+        t.apply(ut("u1", "first question"));
+        t.apply(Event::Tool { id: "t1".into(), patch: ToolPatch { status: Some(Status::Running), ..Default::default() } });
+        t.apply(Event::Ready {
+            agent: "Claude Code".into(),
+            settings: Vec::new(),
+            session: "s".into(),
+            history: History::Kept,
+            supports_steering: false,
+        });
+        assert!(matches!(&t.blocks[1], Block::Tool(c) if c.status == Status::Failed), "nothing keeps spinning");
+    }
+
+    #[test]
+    fn reset_for_import_leaves_no_stale_turn_state() {
+        let mut t = Thread::new(1, 0);
+        for b in ["one", "two", "three"] {
+            t.blocks.push(Block::User(Message::now(b)));
+        }
+        t.settle(None);
+        t.turn_checkpoints.push((2, "tree".into()));
+        t.turn_diffs.push(TurnDiffSummary { turn_block: 2, pre_tree: None, post_tree: None, files: Vec::new() });
+        t.replay_message = Some("u9".into());
+        t.reset_for_import();
+        assert!(t.blocks.is_empty());
+        assert_eq!(t.turn_start, 0);
+        assert_eq!(t.replay_message, None);
+        assert!(t.turn_checkpoints.is_empty());
+        assert!(t.turn_diffs.is_empty());
+        // A replayed tool call before any prompt slices from the turn's start.
+        t.importing = true;
+        t.apply(Event::Tool { id: "t1".into(), patch: ToolPatch::default() });
+        assert_eq!(t.blocks.len(), 1);
+    }
+
+    #[test]
+    fn chat_only_blocks_are_detected() {
+        let mut t = Thread::new(1, 0);
+        t.blocks.push(Block::User(Message::now("hi")));
+        assert!(!t.has_chat_only_blocks());
+        t.blocks.push(Block::Shell(ShellExecution {
+            id: 1,
+            command: "ls".into(),
+            cwd: PathBuf::from("/"),
+            output: String::new(),
+            exit_code: Some(0),
+            running: false,
+            attached_to_agent: false,
+            consumed: false,
+            at: 0,
+        }));
+        assert!(t.has_chat_only_blocks());
     }
 
     fn prompts(receiver: &mut futures::channel::mpsc::UnboundedReceiver<Command>) -> Vec<String> {
