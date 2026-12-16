@@ -129,3 +129,33 @@ fi
 printf '%s\n' 'CHAT_BUILD_STAGE Verify'
 codesign --verify --deep --strict "$destination"
 printf 'Installed %s\n' "$destination"
+
+# The old build keeps running until it is restarted. Offer to do that in a
+# small panel. Later, Escape, no answer within a minute, or no screen to show
+# it on all leave Chat as it is.
+if pgrep -xf "$destination/Contents/MacOS/chat" >/dev/null 2>&1; then
+  build_line=""
+  if commit=$(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null); then
+    branch=$(git -C "$repo_root" branch --show-current 2>/dev/null || true)
+    build_line="${branch:+$branch · }$commit"
+  fi
+  answer=$(osascript -l JavaScript "$repo_root/scripts/restart-prompt.js" \
+    "$destination/Contents/Resources/AppIcon.icns" "$build_line" 2>/dev/null) || answer=""
+  if [ "$answer" = restart ]; then
+    # A normal quit, as with Cmd-Q, so Chat cleans up after itself.
+    osascript -e 'tell application id "uk.co.degreat.chat" to quit' >/dev/null 2>&1 || true
+    tries=0
+    while pgrep -xf "$destination/Contents/MacOS/chat" >/dev/null 2>&1 && [ "$tries" -lt 20 ]; do
+      sleep 0.5
+      tries=$((tries + 1))
+    done
+    if pgrep -xf "$destination/Contents/MacOS/chat" >/dev/null 2>&1; then
+      printf 'Chat did not quit. Quit it yourself, then open it again.\n' >&2
+    else
+      open "$destination"
+      printf 'Reopened Chat.\n'
+    fi
+  else
+    printf 'Reopen Chat to use the new build.\n'
+  fi
+fi
