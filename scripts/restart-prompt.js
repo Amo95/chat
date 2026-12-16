@@ -160,5 +160,6 @@ function run(argv) {
   window.makeKeyAndOrderFront($());
   const code = $.NSApp.runModalForWindow(window);
   window.orderOut($());
-  return code === 1 ? 'restart' : 'later';
+  // JXA hands the response code back as a string.
+  return Number(code) === 1 ? 'restart' : 'later';
 }
